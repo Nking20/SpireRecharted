@@ -1,0 +1,64 @@
+{
+  "EnableMod": true,
+  "EnableExpandedMaps": true,
+  "EnableExtraAncients": true,
+  "EnableDynamicHealth": true,
+  "NormalHealthGrowth": 4,
+  "EliteHealthBonus": 10,
+  "EliteHealthGrowth": 6,
+  "EnableBossHealth": true,
+  "ActOneBossHealthBonus": 10,
+  "ActTwoBossHealthBonus": 15,
+  "ActThreeBossHealthBonus": 20,
+  "ActOneFloors": 27,
+  "MapColumns": 5,
+  "PoisonPercent": [
+    1,
+    1,
+    1
+  ],
+  "ActOneLongColumnWeights": [
+    1,
+    1,
+    1
+  ],
+  "ThirdBossPercent": 20,
+  "ExtraRoutesPerSection": 4,
+  "DiagonalPercent": 55,
+  "RoomWeights": [
+    [
+      50,
+      20,
+      12,
+      5,
+      9
+    ],
+    [
+      49,
+      21,
+      12,
+      5,
+      9
+    ],
+    [
+      38,
+      34,
+      11,
+      5,
+      8
+    ]
+  ],
+  "XWeights": [
+    20,
+    30,
+    20,
+    20,
+    10
+  ],
+  "EnableCompass": true,
+  "EnableSpoils": true,
+  "EnableNeowTwoPicks": true,
+  "LogMaps": false,
+  "LogCheckpoints": false,
+  "SeedRollFunctionKey": 6
+}

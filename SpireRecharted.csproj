@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <GameBranch Condition="'$(GameBranch)' == ''">beta</GameBranch>
+    <DefineConstants Condition="'$(GameBranch)' == 'beta'">$(DefineConstants);STS2_PUBLIC_BETA</DefineConstants>
+    <GameDir Condition="'$(GameDir)' == ''">D:/steam/steamapps/common/Slay the Spire 2</GameDir>
+    <GameData>$(GameDir)/data_sts2_windows_x86_64</GameData>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
+    <Reference Include="sts2" HintPath="$(GameData)/sts2.dll" Private="false" />
+    <Reference Include="0Harmony" HintPath="$(GameData)/0Harmony.dll" Private="false" />
+    <Reference Include="GodotSharp" HintPath="$(GameData)/GodotSharp.dll" Private="false" />
+    <None Update="SpireRecharted.json;settings.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="ValidateGameBranch" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(GameBranch)' != 'main' and '$(GameBranch)' != 'beta'" Text="GameBranch must be main or beta." />
+  </Target>
+</Project>
