@@ -3,15 +3,12 @@
   "EnableExpandedMaps": true,
   "EnableExtraAncients": true,
   "EnableDynamicHealth": true,
-  "NormalHealthGrowth": 4,
-  "EliteHealthBonus": 10,
-  "EliteHealthGrowth": 6,
-  "EnableBossHealth": true,
-  "ActOneBossHealthBonus": 10,
-  "ActTwoBossHealthBonus": 15,
-  "ActThreeBossHealthBonus": 20,
+  "NormalHealthGain": 1,
+  "EliteHealthGain": 2,
+  "BossHealthGain": 5,
   "ActOneFloors": 27,
   "MapColumns": 5,
+  "ShopFloorGap": 3,
   "PoisonPercent": [
     1,
     1,
@@ -60,5 +57,9 @@
   "EnableNeowTwoPicks": true,
   "LogMaps": false,
   "LogCheckpoints": false,
-  "SeedRollFunctionKey": 6
+  "SeedRollFunctionKey": 6,
+  "EffectiveSoloPlayers": 1,
+  "EffectiveDuoPlayers": 2,
+  "EffectiveTrioPlayers": 3,
+  "EffectiveQuartetPlayers": 4
 }

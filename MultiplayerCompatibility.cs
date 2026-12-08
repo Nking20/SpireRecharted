@@ -20,9 +20,11 @@ internal sealed class RechartedSettingsMessage : INetMessage
 {
     private const int MaxPayloadBytes = 4096;
     private byte[] payload = [];
+    internal sealed record RunConfiguration(Settings Settings);
 
     public RechartedSettingsMessage() { }
-    internal RechartedSettingsMessage(Settings settings) => payload = JsonSerializer.SerializeToUtf8Bytes(settings);
+    internal RechartedSettingsMessage(RunConfiguration configuration) =>
+        payload = JsonSerializer.SerializeToUtf8Bytes(configuration);
     public bool ShouldBroadcast => false;
     public bool ShouldBuffer => false;
     public NetTransferMode Mode => NetTransferMode.Reliable;
@@ -43,52 +45,53 @@ internal sealed class RechartedSettingsMessage : INetMessage
         reader.ReadBytes(payload, length);
     }
 
-    internal Settings ReadSettings()
+    internal RunConfiguration ReadSettings()
     {
-        var settings = JsonSerializer.Deserialize<Settings>(payload)
-            ?? throw new InvalidDataException("Missing Spire Recharted settings.");
-        settings.Validate();
-        return settings;
+        var configuration = JsonSerializer.Deserialize<RunConfiguration>(payload);
+        if (configuration?.Settings is null) throw new InvalidDataException("Missing Spire Recharted settings.");
+        configuration.Settings.Validate();
+        return configuration;
     }
 }
 
 internal static class MultiplayerCompatibility
 {
-    private sealed record ActiveRun(ulong Seed, GameMode Mode, ulong[] Players, Settings Settings);
-
-    private static readonly ConditionalWeakTable<INetGameService, Settings> pending = new();
-    private static readonly ConditionalWeakTable<INetGameService, ActiveRun> activeRuns = new();
+    private static readonly ConditionalWeakTable<INetGameService, RechartedSettingsMessage.RunConfiguration> pending = new();
     private static readonly ConditionalWeakTable<INetGameService, SerializableRun> loading = new();
 
-    private static void SetPending(INetGameService net, Settings settings)
+    private static void SetPending(INetGameService net, RechartedSettingsMessage.RunConfiguration configuration)
     {
         pending.Remove(net);
-        pending.Add(net, settings);
+        pending.Add(net, configuration);
     }
 
-    private static void Bind(RunState state, INetGameService net, bool isReload = false)
+    private static void Bind(RunState state, INetGameService net, long? savedStartTime = null)
     {
         if (net.Type is not (NetGameType.Host or NetGameType.Client)) return;
-        ulong[] players = state.Players.Select(player => player.NetId).ToArray();
-        if (!pending.TryGetValue(net, out Settings? settings))
+        Settings settings;
+        if (pending.TryGetValue(net, out var synced))
         {
-            // Quick SL replaces RunState through the existing connection without starting a new lobby.
-            if (!isReload || !activeRuns.TryGetValue(net, out ActiveRun? active) ||
-                active.Seed != state.Rng.Seed || active.Mode != state.GameMode || !active.Players.SequenceEqual(players))
-                throw new InvalidOperationException("Spire Recharted did not receive the host's run settings.");
-            settings = active.Settings;
+            settings = synced.Settings;
+        }
+        else if (savedStartTime is { } started && Configuration.FindActiveSnapshot(state, started) is { } active)
+        {
+            // In-place reloads can rebuild both the run state and the transport wrapper.
+            settings = active;
+        }
+        else
+        {
+            throw new InvalidOperationException("Spire Recharted did not receive the host's run settings.");
         }
         pending.Remove(net);
         loading.Remove(net);
         Configuration.BindRun(state, settings);
-        activeRuns.Remove(net);
-        activeRuns.Add(net, new ActiveRun(state.Rng.Seed, state.GameMode, players, settings));
     }
 
     private static void Announce(INetGameService net, Settings settings)
     {
-        SetPending(net, settings);
-        net.SendMessage(new RechartedSettingsMessage(settings));
+        var configuration = new RechartedSettingsMessage.RunConfiguration(settings);
+        SetPending(net, configuration);
+        net.SendMessage(new RechartedSettingsMessage(configuration));
     }
 
     [HarmonyPatch(typeof(NetClientGameService), MethodType.Constructor, typeof(PeerVersionInfo))]
@@ -113,7 +116,7 @@ internal static class MultiplayerCompatibility
     [HarmonyPatch(typeof(RunManager), nameof(RunManager.SetUpSavedMultiplayer))]
     private static class LoadRun
     {
-        private static void Prefix(RunState state, LoadRunLobby lobby) => Bind(state, lobby.NetService, isReload: true);
+        private static void Prefix(RunState state, LoadRunLobby lobby) => Bind(state, lobby.NetService, lobby.Run.StartTime);
     }
 
     [HarmonyPatch(typeof(StartRunLobby), "BeginRunForAllPlayers")]
@@ -122,7 +125,7 @@ internal static class MultiplayerCompatibility
         private static void Prefix(StartRunLobby __instance, bool ____isBeginningRun)
         {
             if (!____isBeginningRun && __instance.NetService.Type == NetGameType.Host)
-                Announce(__instance.NetService, Configuration.Current);
+                Announce(__instance.NetService, Configuration.Current.LockForNewParty(__instance.Players.Count));
         }
     }
 
@@ -152,8 +155,10 @@ internal static class MultiplayerCompatibility
         private static void Send(INetGameService net, LobbyBeginLoadedRunMessage message)
         {
             if (net.Type == NetGameType.Host)
-                Announce(net, Configuration.ForMultiplayerSave(loading.GetValue(net, _ =>
-                    throw new InvalidOperationException("The multiplayer lobby has no save."))));
+            {
+                var save = loading.GetValue(net, _ => throw new InvalidOperationException("The multiplayer lobby has no save."));
+                Announce(net, Configuration.ForMultiplayerSave(save));
+            }
             net.SendMessage(message);
         }
     }
@@ -168,7 +173,7 @@ internal static class MultiplayerCompatibility
         {
             var state = RunManager.Instance.DebugOnlyGetState()
                 ?? throw new InvalidOperationException("There is no run to rejoin.");
-            net.SendMessage(new RechartedSettingsMessage(Configuration.ForRun(state)), peer);
+            net.SendMessage(new RechartedSettingsMessage(new(Configuration.ForRun(state))), peer);
             net.SendMessage(message, peer);
         }
     }

@@ -3,7 +3,7 @@
   "name": "重绘尖塔 / Spire Recharted",
   "author": "FiveColumnSpire",
   "description": "可切换五列或七列的扩展地图、额外先古与多 Boss 路线，支持单人、联机和恐惧模式 / Expanded maps, extra Ancients, and multi-Boss routes in solo and co-op.",
-  "version": "0.1.38",
+  "version": "0.1.61",
   "has_pck": false,
   "has_dll": true,
   "min_game_version": "0.114.0",

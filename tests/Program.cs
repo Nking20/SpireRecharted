@@ -4,9 +4,20 @@ using System.Text.Json;
 var settings = new Settings();
 settings.Validate();
 int failures = 0;
+if (args.Contains("--effective-players")) return EffectivePlayerTests.Run() == 0 ? 0 : 1;
+CheckZeroExtraRoutes();
+if (args.Contains("--zero-extra-routes")) return 0;
+CheckEarlyEliteRoutes();
+if (args.Contains("--early-elites")) return 0;
+CheckActThreeFinales();
+if (args.Contains("--act-three-finale")) return 0;
 CheckBalance();
 CheckSettings();
+CheckActTwoMidBoss();
+if (args.Contains("--act-two-health")) return failures == 0 ? 0 : 1;
+failures += EffectivePlayerTests.Run();
 CheckBossIntermission();
+CheckShopGapSetting();
 for (int act = 1; act <= 3; act++) Run(act, 10000, false, false);
 Run(2, 1000, true, false);
 Run(2, 1000, false, true);
@@ -30,6 +41,123 @@ Run(3, 1000, true, false, extraAncients: false);
 Run(2, 1000, false, true, swarming: true, columns: 7);
 Run(3, 1000, false, false, swarming: true, extraAncients: false, columns: 7);
 return failures == 0 ? 0 : 1;
+
+static string Signature(Layout value) => string.Join(";", value.Sites.Values.OrderBy(s => s.Cell.Floor).ThenBy(s => s.Cell.Col)
+    .Select(s => $"{s.Cell}:{s.Room}:{s.Fixed}:{s.IsX}:{string.Join(',', s.Children.Select(c => c.Cell).OrderBy(c => c.Col))}"));
+
+void CheckZeroExtraRoutes()
+{
+    int checkedMaps = 0;
+    foreach (int columns in new[] { 5, 7 })
+    foreach (int act in new[] { 1, 2, 3 })
+    foreach (int floors in act == 1 ? new[] { 17, 27, 36 } : new[] { 27 })
+    foreach (int poison in new[] { 0, 100 })
+    foreach (bool swarming in new[] { false, true })
+    {
+        var config = settings with
+        {
+            ExtraRoutesPerSection = 0, MapColumns = columns, ActOneFloors = floors, PoisonPercent = [poison, poison, poison]
+        };
+        config.Validate();
+        for (ulong seed = 1; seed <= 48; seed++)
+        {
+            try
+            {
+                Layout map = MapGenerator.Generate(seed, act, config, spoils: act == 2 && seed % 2 == 0,
+                    swarmingElites: swarming);
+                if (MapValidator.Error(map) is { } error) throw new InvalidOperationException(error);
+                CheckExplorationRooms(map);
+                checkedMaps++;
+            }
+            catch (InvalidOperationException error)
+            {
+                throw new InvalidOperationException(
+                    $"Zero extra routes: act {act}, {columns} columns, {floors} floors, poison {poison}, swarming {swarming}, seed {seed}", error);
+            }
+        }
+    }
+    Console.WriteLine($"Zero extra routes: {checkedMaps} valid maps with required gates and shop spacing");
+}
+
+void CheckEarlyEliteRoutes()
+{
+    foreach (int columns in new[] { 5, 7 })
+    {
+        var config = settings with { MapColumns = columns };
+        var firstActCounts = new Dictionary<int, int>();
+        int staggered = 0;
+        for (ulong seed = 1; seed <= 120; seed++)
+        {
+            Layout first = MapGenerator.Generate(seed, 1, config, swarmingElites: seed % 2 == 0);
+            var chests = first.Sites.Values.Where(site => site.Cell.Floor == MapGenerator.ActOneTreasureFloor).ToArray();
+            if (chests.Any(chest => chest.Room != Room.Treasure || chest.Children.Single().Room != Room.Elite))
+                throw new InvalidOperationException($"A treasure path misses its mandatory elite for seed {seed}");
+            Add(firstActCounts, chests.Select(chest => chest.Children.Single()).Distinct().Count());
+            CheckExplorationRooms(first);
+
+            Layout second = MapGenerator.Generate(seed, 2, config, spoils: seed % 3 == 0, swarmingElites: seed % 2 == 0);
+            Site elite = second.Sites.Values.Single(site => site.Room == Room.Elite &&
+                site.Cell.Floor is MapGenerator.VanillaEliteFloor or MapGenerator.ActTwoEarlyEliteLastFloor);
+            Site question = second.Sites.Values.Single(site => site.Fixed && site.Room == Room.Unknown &&
+                site.Cell.Floor is >= 6 and <= 9);
+            if (elite.Cell.Floor != question.Cell.Floor) staggered++;
+            var reachable = new HashSet<Site> { second.Start };
+            foreach (Site site in second.Sites.Values.OrderBy(site => site.Cell.Floor))
+                if (reachable.Contains(site))
+                    foreach (Site child in site.Children.Where(child => child != elite))
+                        reachable.Add(child);
+            if (!reachable.Contains(question) || !reachable.Contains(second.FinalBoss))
+                throw new InvalidOperationException($"Act II lost its early elite bypass for seed {seed}");
+            CheckExplorationRooms(second);
+        }
+        if (firstActCounts.Count != 3 || staggered is <= 0 or >= 120)
+            throw new InvalidOperationException($"Missing early elite variants: Act I {Show(firstActCounts)}, Act II staggered {staggered}/120");
+        Console.WriteLine($"{columns} columns: Act I gate count {Show(firstActCounts)}, Act II staggered {staggered}/120");
+    }
+}
+
+void CheckActThreeFinales()
+{
+    foreach (int columns in new[] { 5, 7 })
+    foreach (bool compass in new[] { false, true })
+    foreach (bool swarming in new[] { false, true })
+    foreach (ulong seed in Enumerable.Range(1, 32).Select(value => (ulong)value))
+    {
+        var config = settings with { MapColumns = columns };
+        Layout map = MapGenerator.Generate(seed, 3, config, compass, swarmingElites: swarming);
+        var fire = map.Sites[new Cell(21, columns / 2)];
+        var first = fire.Children.Single();
+        if (map.Floors != 23 || fire.Room != Room.Rest || first.Room != Room.Boss ||
+            map.Sites.Values.Count(site => site.Room == Room.Boss) != 2 ||
+            first.Children.Single() != map.FinalBoss || map.FinalBoss.Children.Single().Room != Room.Exit)
+            throw new InvalidOperationException($"Incorrect Act III finale for seed {seed}, {columns} columns, compass {compass}");
+        if (!compass) CheckExplorationRooms(map, config.ShopFloorGap);
+    }
+    Console.WriteLine("Act III: the campfire leads directly to two Bosses in both widths, with and without Compass and Swarming Elites");
+}
+
+void CheckActTwoMidBoss()
+{
+    foreach (int columns in new[] { 5, 7 })
+    foreach (bool swarming in new[] { false, true })
+    foreach (bool spoils in new[] { false, true })
+    foreach (ulong seed in Enumerable.Range(1, 40).Select(value => (ulong)value))
+    {
+        var forced = settings with { ThirdBossPercent = 100, MapColumns = columns };
+        Layout map = MapGenerator.Generate(seed, 2, forced, spoils: spoils, swarmingElites: swarming);
+        Site exit = map.Sites.Values.Single(site => site.Room == Room.Exit && site.Cell.Floor < map.Floors - 1);
+        Site mid = map.Sites.Values.Single(site => site.Children.Contains(exit));
+        if (map.Floors != 27 || mid.Room != Room.Boss || mid.Children.Count != 2 ||
+            map.Sites.Values.Count(site => site.Room == Room.Boss) != 4 ||
+            !map.Sites.Values.Where(site => site.Children.Contains(mid)).All(site => site.Room == Room.Rest))
+            throw new InvalidOperationException($"Invalid Act II Boss routes for seed {seed}");
+        CheckExplorationRooms(map);
+        Layout compass = MapGenerator.Generate(seed, 2, forced, compass: true);
+        if (compass.Sites.Values.Count(site => site.Room == Room.Boss) != 2)
+            throw new InvalidOperationException("The Compass always has two Bosses");
+    }
+    Console.WriteLine("Act II: verified the early portal, three-Boss route, shops, Spoils and unchanged Compass for both widths");
+}
 
 void CheckBossIntermission()
 {
@@ -62,6 +190,7 @@ void CheckShortPoisonMap()
     {
         var config = settings with { ActOneFloors = 17, MapColumns = columns, PoisonPercent = [100, 0, 0], ThirdBossPercent = 100 };
         Layout map = MapGenerator.Generate(1, 1, config);
+        CheckExplorationRooms(map);
         if (!map.Poison || map.Floors != 17 || MapValidator.Error(map) is not null)
         {
             failures++;
@@ -88,6 +217,7 @@ void CompareWidths(int act, int count, bool swarming)
             for (int i = 0; i < pair.Length; i++)
             {
                 Layout map = pair[i];
+                CheckExplorationRooms(map);
                 if (map.Columns != 5 + 2 * i || map.Floors != pair[0].Floors ||
                     map.Start.Cell.Col != map.Columns / 2 || MapValidator.Error(map) is not null)
                     throw new InvalidOperationException($"Invalid {map.Columns}-column map");
@@ -146,6 +276,7 @@ void CompareWidths(int act, int count, bool swarming)
             try
             {
                 Layout map = MapGenerator.Generate(seed, 1, extreme, swarmingElites: swarming);
+                CheckExplorationRooms(map);
                 if (map.Columns != 7 || map.Floors != floors || MapValidator.Error(map) is not null)
                     throw new InvalidOperationException("Invalid map at a supported floor limit");
             }
@@ -171,6 +302,7 @@ void Run(int act, int count, bool compass, bool spoils, bool swarming = false, b
     var xFloors = new Dictionary<int, int>();
     var rooms = new Dictionary<Room, int>();
     long junctions = 0;
+    int longCombatMaps = 0;
     var diag = new Dictionary<int, int>();
     ulong? capSeed = null;
     int cap = act == 1 ? 6 : 4;
@@ -185,6 +317,7 @@ void Run(int act, int count, bool compass, bool spoils, bool swarming = false, b
                 throw new InvalidOperationException("Invalid map width or compass column");
             if (map.Floors != (act == 3 ? 23 : compass ? 25 : 27))
                 throw new InvalidOperationException("Unexpected floor count");
+            if (!compass && CheckExplorationRooms(map) >= 4) longCombatMaps++;
             if (act == 1 && map.Start.Children.Any(child => child.Room != Room.Monster))
                 throw new InvalidOperationException("Neow branches must all begin with a normal fight");
             if (act > 1 && (map.Start.Room != Room.Ancient ||
@@ -237,8 +370,6 @@ void Run(int act, int count, bool compass, bool spoils, bool swarming = false, b
                 if (sections.Length != 3 || sections.Any(section => section.Count() is < 2 or > 5))
                     throw new InvalidOperationException("Elites concentrated in one section");
             }
-            string Signature(Layout value) => string.Join(";", value.Sites.Values.OrderBy(s => s.Cell.Floor).ThenBy(s => s.Cell.Col)
-                .Select(s => $"{s.Cell}:{s.Room}:{s.Fixed}:{s.IsX}:{string.Join(',', s.Children.Select(c => c.Cell).OrderBy(c => c.Col))}"));
             if (seed % 25 == 0 && Signature(map) != Signature(MapGenerator.Generate(seed, act, config, compass, spoils, swarming)))
                 throw new InvalidOperationException("Map replay differs");
             var results = new Dictionary<Site, HashSet<(int Elite, int Boss, int Combat)>> { [map.Start] = [(0, 0, 0)] };
@@ -290,6 +421,12 @@ void Run(int act, int count, bool compass, bool spoils, bool swarming = false, b
     Console.WriteLine($"  maxElite {Show(maxElite)} minElite {Show(minElite)} minCombat {Show(minCombat)} maxBoss {Show(bosses)}");
     Console.WriteLine($"  exploration junctions avg={(double)junctions / (count - failed):F2} longColumns {Show(longColumns)} diagonals(10-wide bins) {Show(diag)} X {Show(xRooms)} X floors {Show(xFloors)}");
     Console.WriteLine($"  rooms {Show(rooms)}");
+    if (!compass) Console.WriteLine($"  maps with four or more connected fights: {longCombatMaps}/{count}");
+    if (!compass && count == 10000 && longCombatMaps is < 1 or > 150)
+    {
+        failures++;
+        Console.Error.WriteLine($"FAIL act={act}: rare combat streak frequency {longCombatMaps}/{count}");
+    }
 
     Room[] expectedIntermissions = act <= 2 ? [Room.Rest, Room.Shop, Room.Monster, Room.Elite] : [];
     int[] expectedIntermissionFloors = act <= 2 ? [26] : [];
@@ -302,33 +439,86 @@ void Run(int act, int count, bool compass, bool spoils, bool swarming = false, b
     }
 }
 
+void CheckShopGapSetting()
+{
+    foreach (int gap in new[] { 2, 4 })
+    foreach (int act in new[] { 1, 2, 3 })
+    {
+        var config = settings with { ShopFloorGap = gap };
+        config.Validate();
+        for (ulong seed = 0; seed < 30; seed++)
+        {
+            try { CheckExplorationRooms(MapGenerator.Generate(seed, act, config), gap); }
+            catch (InvalidOperationException error)
+            {
+                failures++;
+                Console.Error.WriteLine($"FAIL shop gap={gap}, act={act}, seed={seed}: {error.Message}");
+            }
+        }
+    }
+}
+
+static int CheckExplorationRooms(Layout map, int requestedGap = 3)
+{
+    int[] shopFloors = map.Sites.Values.Where(site => site.Room == Room.Shop)
+        .Select(site => site.Cell.Floor).Order().ToArray();
+    int minimumGap = map.Floors < 23 ? 2 : requestedGap;
+    int minimumShops = map.Floors < 23 ? 3 : 4;
+    if (shopFloors.Length < minimumShops || shopFloors.Length > 5 ||
+        shopFloors.Zip(shopFloors.Skip(1), (first, second) => second - first).Any(gap => gap < minimumGap))
+        throw new InvalidOperationException($"Expected {minimumShops}–5 shops with a gap of at least {minimumGap}, got {string.Join(", ", shopFloors)}");
+
+    int eliteFloor = map.Sites.Values.Where(site => site.Room == Room.Elite).Min(site => site.Cell.Floor);
+    var consecutiveFights = new Dictionary<Site, int>();
+    var consecutiveFixedFights = new Dictionary<Site, int>();
+    int longest = 0;
+    foreach (Site site in map.Sites.Values.OrderBy(site => site.Cell.Floor))
+    {
+        if (site.Room is not (Room.Monster or Room.Elite)) continue;
+        int streak = consecutiveFights.GetValueOrDefault(site) + 1;
+        int fixedStreak = site.Fixed ? consecutiveFixedFights.GetValueOrDefault(site) + 1 : 0;
+        int limit = map.RareLongCombat ? 6 : site.Cell.Floor < eliteFloor || fixedStreak == 3 ? 3 : 2;
+        if (streak > limit) throw new InvalidOperationException($"{streak} consecutive fights at {site.Cell}, limit {limit}");
+        longest = Math.Max(longest, streak);
+        foreach (Site child in site.Children)
+        {
+            if (!map.RareLongCombat && child.Cell.Floor >= eliteFloor && site.Room == Room.Monster && child.Room == Room.Monster)
+                throw new InvalidOperationException($"Consecutive ordinary fights after the first elite floor at {child.Cell}");
+            consecutiveFights[child] = Math.Max(consecutiveFights.GetValueOrDefault(child), streak);
+            if (fixedStreak > consecutiveFixedFights.GetValueOrDefault(child)) consecutiveFixedFights[child] = fixedStreak;
+        }
+    }
+    return longest;
+}
+
 void CheckSettings()
 {
-    var legacy = JsonSerializer.Deserialize<Settings>("""{"ActOneFloors":28,"XWeights":[10,20,30,35,5]}""")!;
+    var legacy = JsonSerializer.Deserialize<Settings>(
+        """{"ActOneFloors":28,"XWeights":[10,20,30,35,5],"NormalHealthGrowth":4,"EnableBossHealth":false}""")!;
     legacy.Validate();
     var edited = legacy with
     {
         EnableMod = false, EnableExpandedMaps = false, EnableExtraAncients = false, EnableNeowTwoPicks = false,
-        EnableDynamicHealth = false, EnableBossHealth = false, NormalHealthGrowth = 0, EliteHealthBonus = 200
+        EnableDynamicHealth = false, NormalHealthGain = 0, EliteHealthGain = 200, BossHealthGain = 7
     };
     var restored = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(edited))!;
     restored.Validate();
     var cases = new (bool Passed, string Description)[]
     {
         (legacy.EnableExpandedMaps && legacy.EnableExtraAncients && legacy.EnableDynamicHealth &&
-            legacy.BossBonus(3) == 20 && legacy.MapColumns == 5,
-            "legacy settings have the 0.1.4 gameplay defaults"),
+            legacy.NormalHealthGain == 1 && legacy.EliteHealthGain == 2 && legacy.BossHealthGain == 5 && legacy.MapColumns == 5,
+            "legacy settings use the new default health gains"),
         (legacy.EnableMod && !restored.EnableMod, "master switch defaults on for old settings and round-trips when off"),
         (restored.ActOneFloors == 28 && restored.XWeights.SequenceEqual(new[] {10, 20, 30, 35, 5}),
             "legacy advanced fields survive save"),
         (!restored.EnableExpandedMaps && !restored.EnableExtraAncients && !restored.EnableNeowTwoPicks &&
-            !restored.EnableDynamicHealth && !restored.EnableBossHealth, "all five switches round-trip"),
-        (restored.NormalHealthGrowth == 0 && restored.EliteHealthBonus == 200, "percentage boundaries round-trip"),
-        (restored.BossBonus(1) == 0 && (legacy with { ActTwoBossHealthBonus = 47 }).BossBonus(2) == 47,
-            "Boss switch and custom act value"),
-        (BalanceRules.NormalBonus(1, 5, 0) == 0 && BalanceRules.NormalBonus(1, 5, 17) == 34 &&
-            BalanceRules.EliteBonus(1, 3, 20, 11) == 42, "custom growth formulas"),
-        (Reject(legacy with { EliteHealthGrowth = -1 }) && Reject(legacy with { NormalHealthGrowth = 201 }),
+            !restored.EnableDynamicHealth, "gameplay switches round-trip"),
+        (restored.NormalHealthGain == 0 && restored.EliteHealthGain == 200 && restored.BossHealthGain == 7,
+            "percentage boundaries round-trip"),
+        (BalanceRules.HealthBonus(restored, 10, 2, 1) == 0 &&
+            BalanceRules.HealthBonus(restored with { EnableDynamicHealth = true }, 10, 2, 1) == 407,
+            "shared switch and custom gains"),
+        (Reject(legacy with { EliteHealthGain = -1 }) && Reject(legacy with { NormalHealthGain = 201 }),
             "invalid percentages are rejected"),
         (Reject(legacy with { MapColumns = 6 }), "unsupported map width is rejected")
     };
@@ -351,30 +541,12 @@ void CheckBalance()
 {
     var checks = new (string Name, int Actual, int Expected)[]
     {
-        ("Act 1 normal 3", BalanceRules.ScaleHealth(100, BalanceRules.NormalBonus(1, 3)), 100),
-        ("Act 1 normal 4", BalanceRules.ScaleHealth(100, BalanceRules.NormalBonus(1, 4)), 104),
-        ("Act 1 normal 5", BalanceRules.ScaleHealth(100, BalanceRules.NormalBonus(1, 5)), 108),
-        ("Act 1 normal 9", BalanceRules.ScaleHealth(100, BalanceRules.NormalBonus(1, 9)), 124),
-        ("Act 2 normal 2", BalanceRules.ScaleHealth(100, BalanceRules.NormalBonus(2, 2)), 100),
-        ("Act 2 normal 3", BalanceRules.ScaleHealth(100, BalanceRules.NormalBonus(2, 3)), 104),
-        ("Act 3 normal 3", BalanceRules.ScaleHealth(100, BalanceRules.NormalBonus(3, 3)), 104),
-        ("Act 1 elite gate", BalanceRules.ScaleHealth(100, BalanceRules.EliteBonus(1, 1, isActOneGate: true)), 100),
-        ("Act 1 elite 1", BalanceRules.ScaleHealth(100, BalanceRules.EliteBonus(1, 1)), 110),
-        ("Act 1 elite 2", BalanceRules.ScaleHealth(100, BalanceRules.EliteBonus(1, 2)), 116),
-        ("Act 1 elite 6", BalanceRules.ScaleHealth(100, BalanceRules.EliteBonus(1, 6)), 140),
-        ("Act 2 elite 1", BalanceRules.ScaleHealth(100, BalanceRules.EliteBonus(2, 1)), 110),
-        ("Act 2 elite 2", BalanceRules.ScaleHealth(100, BalanceRules.EliteBonus(2, 2)), 120),
-        ("Act 2 elite 3", BalanceRules.ScaleHealth(100, BalanceRules.EliteBonus(2, 3)), 140),
-        ("Act 2 elite 4", BalanceRules.ScaleHealth(100, BalanceRules.EliteBonus(2, 4)), 160),
-        ("Act 3 elite 1 resets", BalanceRules.ScaleHealth(100, BalanceRules.EliteBonus(3, 1)), 110),
-        ("Act 3 elite 2", BalanceRules.ScaleHealth(100, BalanceRules.EliteBonus(3, 2)), 120),
-        ("Act 3 elite 3", BalanceRules.ScaleHealth(100, BalanceRules.EliteBonus(3, 3)), 140),
-        ("Act 1 boss", BalanceRules.ScaleHealth(100, settings.BossBonus(1)), 110),
-        ("Act 2 boss", BalanceRules.ScaleHealth(100, settings.BossBonus(2)), 115),
-        ("Act 3 first boss", BalanceRules.ScaleHealth(100, settings.BossBonus(3)), 120),
-        ("Act 3 final boss", BalanceRules.ScaleHealth(100, settings.BossBonus(3, isFinalBoss: true)), 135),
-        ("Act 3 custom final boss", (settings with { ActThreeBossHealthBonus = 40 }).BossBonus(3, isFinalBoss: true), 55),
-        ("Boss health disabled", (settings with { EnableBossHealth = false }).BossBonus(3, isFinalBoss: true), 0),
+        ("No previous wins", BalanceRules.HealthBonus(settings, 0, 0, 0), 0),
+        ("Normal, Elite and Boss gains", BalanceRules.HealthBonus(settings, 1, 1, 1), 8),
+        ("Cumulative health", BalanceRules.ScaleHealth(100, BalanceRules.HealthBonus(settings, 5, 2, 3)), 124),
+        ("First Boss uses the shared multiplier", BalanceRules.ScaleHealth(100, 20, BalanceRules.BossHealthBonus(0)), 120),
+        ("Second Boss has a separate 1.05 multiplier", BalanceRules.ScaleHealth(100, 20, BalanceRules.BossHealthBonus(1)), 126),
+        ("Third Boss has a separate 1.10 multiplier", BalanceRules.ScaleHealth(100, 20, BalanceRules.BossHealthBonus(2)), 132),
         ("91 HP at 4%", BalanceRules.ScaleHealth(91, 4), 95),
         ("Ancient 80/10", 10 + BalanceRules.SecondAncientHeal(80, 10), 31),
         ("Ancient 80/30", 30 + BalanceRules.SecondAncientHeal(80, 30), 45),
@@ -390,12 +562,12 @@ void CheckBalance()
         ("Act 1 no extra curse", BalanceRules.ShouldGrantSecondAncientCurse(1, 123, 4, false) ? 1 : 0, 0),
         ("Act 3 curse after no Act 2 curse", BalanceRules.ShouldGrantSecondAncientCurse(3, 123, 4, false) ? 1 : 0, 1),
         ("Act 3 exempt after receiving or declining Act 2", BalanceRules.ShouldGrantSecondAncientCurse(3, 123, 4, true) ? 1 : 0, 0),
-        ("Mid-act Ancient gold covers all 26 amounts", Enumerable.Range(0, 1000)
+        ("Mid-act Ancient gold covers all 46 amounts", Enumerable.Range(0, 1000)
             .Select(seed => BalanceRules.AncientSkipGold(2, (ulong)seed, 4)).Distinct()
-            .Order().SequenceEqual(Enumerable.Range(50, 26)) ? 1 : 0, 1),
-        ("Opening Ancient gold covers all 26 amounts", Enumerable.Range(0, 1000)
+            .Order().SequenceEqual(Enumerable.Range(75, 46)) ? 1 : 0, 1),
+        ("Opening Ancient gold covers all 46 amounts", Enumerable.Range(0, 1000)
             .Select(seed => BalanceRules.AncientSkipGold(2, (ulong)seed, 4, isOpening: true)).Distinct()
-            .Order().SequenceEqual(Enumerable.Range(50, 26)) ? 1 : 0, 1),
+            .Order().SequenceEqual(Enumerable.Range(75, 46)) ? 1 : 0, 1),
         ("Act 2 curse rate within 48–52%", Enumerable.Range(0, 10000).Count(seed =>
             BalanceRules.ShouldGrantSecondAncientCurse(2, (ulong)seed, 4, false)) is >= 4800 and <= 5200 ? 1 : 0, 1)
     };

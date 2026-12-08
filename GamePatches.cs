@@ -22,8 +22,10 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Extensions;
 using MegaCrit.Sts2.Core.Factories;
+using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Modding;
@@ -38,10 +40,12 @@ using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.RunHistoryScreen;
+using MegaCrit.Sts2.Core.Odds;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Random;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Runs.History;
 
 namespace SpireRecharted;
 
@@ -56,7 +60,7 @@ public static class Plugin
             return;
         }
         Configuration.Load();
-        const string id = "SpireRecharted.v0138";
+        const string id = "SpireRecharted.v0143";
         var harmony = new Harmony(id);
         try
         {
@@ -68,8 +72,9 @@ public static class Plugin
             throw;
         }
         Callable.From(() => MidActFurCoatPatch.PatchPreview(harmony)).CallDeferred();
+        Callable.From(() => RewindCompatibility.PatchAutoPan(harmony)).CallDeferred();
         Callable.From(ModConfigIntegration.RegisterIfAvailable).CallDeferred();
-        Log.Info($"[SpireRecharted] 0.1.38 ({SteamBranchCompatibility.Branch}) loaded.");
+        Log.Info($"[SpireRecharted] 0.1.61 ({SteamBranchCompatibility.Branch}) loaded.");
     }
 
     internal static bool Supported(IRunState state) =>
@@ -254,7 +259,10 @@ internal static class RestoreFixedNodesPatch
         MapPoint? treasureGate = actIndex == 1 && map.GetPointsInRow(9).Count() == 1
             ? map.GetPointsInRow(9).First() : null;
         int center = map.StartingMapPoint.coord.col;
-        bool compass = actIndex is 1 or 2 && map.GetAllMapPoints().All(p => p.coord.col == center);
+        // The former three-Boss Compass route can have one shop branching off its center line.
+        bool compass = actIndex is 1 or 2 && map.GetAllMapPoints().All(point => point.coord.col == center ||
+            actIndex == 2 && point.PointType == MapPointType.Shop &&
+            point.parents.Any(parent => parent.PointType == MapPointType.Boss));
         int chestRow = ExpandedMap.HasLegacyActThreeLandmarks(map, actIndex)
             ? ExpandedMap.LegacyActThreeTreasureRow : MapGenerator.TreasureFloor(actIndex + 1) - 1;
         int secondAncientRow = ExpandedMap.SecondAncientRow(map, actIndex);
@@ -325,12 +333,19 @@ internal static class CompassScopePatch
 [HarmonyPatch(typeof(MapTravel), nameof(MapTravel.GetTravelablePointsFrom))]
 internal static class TravelRulesPatch
 {
-    private static bool Prefix(IRunState runState, MapPoint currentPoint, ref IEnumerable<MapPoint> __result)
+    private static void Postfix(IRunState runState, MapPoint currentPoint, ref IEnumerable<MapPoint> __result)
     {
-        if (!ExpandedMap.IsExpanded(runState.Map)) return true;
-        // Free travel is deliberately limited to actual edges so it cannot skip bosses or bypass a gate.
-        __result = currentPoint.Children;
-        return false;
+        if (!ExpandedMap.IsExpanded(runState.Map) || ReferenceEquals(__result, currentPoint.Children)) return;
+        if (currentPoint.PointType == MapPointType.Boss)
+        {
+            __result = currentPoint.Children;
+            return;
+        }
+
+        // Keep the native next-row flight options, and retain direct links to nodes outside the grid.
+        // Entering a portal or a room on the far side of a Boss still requires its actual edge.
+        __result = currentPoint.Children.Concat(__result.Where(point => !ExpandedMap.IsExit(point) &&
+            !point.parents.Any(parent => parent.PointType == MapPointType.Boss))).Distinct();
     }
 }
 
@@ -346,7 +361,8 @@ internal static class EnterCoordPatch
         if (state is null || !ExpandedMap.IsExpanded(state.Map)) return true;
         MapPoint? target = state.Map.GetPoint(coord);
         MapPoint? current = state.CurrentMapPoint;
-        if (target is null || (current is null ? target != state.Map.StartingMapPoint : !current.Children.Contains(target)))
+        if (target is null || (current is null ? target != state.Map.StartingMapPoint :
+            !MapTravel.GetTravelablePointsFrom(state, current).Contains(target)))
         {
             __result = Task.CompletedTask;
             return false;
@@ -599,7 +615,7 @@ internal static class BossIntermissionRewardPatch
 
         // Use one set-level upgrade roll in place of individual vanilla upgrade rolls.
         var cards = CardFactory.CreateForReward(player, count, (options with { }).WithFlags(CardCreationFlags.NoUpgradeRoll)).ToArray();
-        UpgradeChoices(player, cards.Select(result => result.Card).ToArray());
+        UpgradeChoices(player, cards.Select(result => result.Card).ToArray(), EffectivePlayerRewards.ExtraCardRng(options));
         return cards;
     }
 
@@ -614,9 +630,9 @@ internal static class BossIntermissionRewardPatch
         upgradedFixedRewards.Add(__instance, new object());
     }
 
-    private static void UpgradeChoices(Player player, CardModel[] cards)
+    private static void UpgradeChoices(Player player, CardModel[] cards, Rng? rewardRng = null)
     {
-        var rng = player.PlayerRng.Rewards;
+        var rng = rewardRng ?? player.PlayerRng.Rewards;
         int target = cards.Length > 2 ? 2 + (rng.NextInt(100) < 25 ? 1 : 0) : cards.Length;
         int remaining = target - cards.Count(card => card.IsUpgraded);
         var available = cards.Where(card => !card.IsUpgraded && card.IsUpgradable).ToList();
@@ -654,6 +670,19 @@ internal static class BossProceedPatch
     {
         // The map vote will wait for the party once everyone leaves their own rewards screen.
         if (ContinueOnMap(RunManager.Instance.DebugOnlyGetState())) __result = false;
+    }
+}
+
+[HarmonyPatch(typeof(RunManager), "SendPostActionChecksum")]
+internal static class ExpandedMapVoteChecksumPatch
+{
+    private static bool Prefix(RunManager __instance, GameAction action)
+    {
+        // A vote may arrive while a peer is still finishing the previous fight.
+        // Keep map votes out of the combat checksum sequence on both sides.
+        return action is not VoteForMapCoordAction ||
+            __instance.NetService?.Type is not (NetGameType.Host or NetGameType.Client) ||
+            !ExpandedMap.IsExpanded(__instance.DebugOnlyGetState()?.Map);
     }
 }
 
@@ -706,33 +735,55 @@ internal static class LavaRockBossRewardsPatch
     }
 }
 
-[HarmonyPatch]
-internal static class LavaRockDescriptionPatch
+internal static class BossProgression
 {
-    private const string DescriptionKey = "SPIRE_RECHARTED_LAVA_ROCK.description";
+    internal static bool HasMixedCardRewards(IRunState run) => run.CurrentActIndex is 0 or 1 &&
+        run.CurrentRoom is CombatRoom { RoomType: RoomType.Boss } && Plugin.Supported(run) && PreviousWinsInAct(run) > 0;
 
-    private static IEnumerable<MethodBase> TargetMethods()
+    internal static int PreviousWinsInAct(IRunState state)
     {
-        yield return AccessTools.PropertyGetter(typeof(RelicModel), nameof(RelicModel.DynamicDescription));
-        yield return AccessTools.PropertyGetter(typeof(RelicModel), nameof(RelicModel.DynamicEventDescription));
+        var history = state.MapPointHistory.ElementAtOrDefault(state.CurrentActIndex);
+        if (history is null) return 0;
+        var current = state.CurrentMapPointHistoryEntry?.Rooms.LastOrDefault();
+        // The reward is rolled after victory has already been written to the current room.
+        if (state.CurrentRoom is not CombatRoom { RoomType: RoomType.Boss } combat ||
+            current?.ModelId != combat.Encounter.Id || current?.RoomType != RoomType.Boss)
+            current = null;
+        return history.SelectMany(point => point.Rooms).Count(room => room.RoomType == RoomType.Boss &&
+            room.TurnsTaken > 0 && room.MonsterIds.Count > 0 && !ReferenceEquals(room, current));
     }
+}
 
-    private static void Postfix(RelicModel __instance, ref LocString __result)
+[HarmonyPatch(typeof(CardRarityOdds), "GetBaseOdds")]
+internal static class ExtraBossCardOddsPatch
+{
+    private static bool Prefix(CardRarityOddsType __0, CardRarity __1, ref float __result)
     {
-        if (__instance is not LavaRock || RunManager.Instance.DebugOnlyGetState() is not { } state ||
-            !Plugin.Supported(state) || !ExpandedMap.IsExpanded(state.Map))
-            return;
+        if (__0 != CardRarityOddsType.BossEncounter ||
+            RunManager.Instance?.DebugOnlyGetState() is not { } run || !BossProgression.HasMixedCardRewards(run))
+            return true;
 
-        var localization = LocManager.Instance;
-        var relics = localization.GetTable("relics");
-        if (LocString.GetIfExists("relics", DescriptionKey) is null)
-            relics.MergeWith(new Dictionary<string, string>
-            {
-                [DescriptionKey] = localization.Language == "zhs"
-                    ? "第一幕每击败一个首领，额外获得 2 件遗物。"
-                    : "Gain 2 additional relics whenever you defeat a Boss in Act I."
-            });
-        __result = new LocString("relics", DescriptionKey);
+        __result = __1 switch
+        {
+            CardRarity.Uncommon => 1f - BalanceRules.ExtraBossRareChance,
+            CardRarity.Rare => BalanceRules.ExtraBossRareChance,
+            _ => 0f
+        };
+        return false;
+    }
+}
+
+[HarmonyPatch(typeof(CardReward), "IconPath", MethodType.Getter)]
+internal static class ExtraBossCardIconPatch
+{
+    private static readonly Func<CardReward, CardCreationOptions> getOptions =
+        AccessTools.MethodDelegate<Func<CardReward, CardCreationOptions>>(AccessTools.PropertyGetter(typeof(CardReward), "Options"));
+
+    private static void Postfix(CardReward __instance, ref string __result)
+    {
+        if (getOptions(__instance) is { Source: CardCreationSource.Encounter, RarityOdds: CardRarityOddsType.BossEncounter } &&
+            BossProgression.HasMixedCardRewards(__instance.Player.RunState))
+            __result = ImageHelper.GetImagePath("ui/reward_screen/reward_icon_uncommon.png");
     }
 }
 
@@ -780,6 +831,43 @@ internal static class MidActFurCoatPatch
     private static readonly PropertyInfo savedRows = AccessTools.Property(typeof(FurCoat), "FurCoatCoordRows");
     private static readonly PropertyInfo coordsSet = AccessTools.Property(typeof(FurCoat), "FurCoatCoordsSet");
 
+    private static int RoomLimit(int actIndex, bool midAct) => actIndex == 2 && midAct ? 9 : 12;
+
+    private static bool WasPickedAt(MapPointHistoryEntry? history, FurCoat coat) =>
+        history?.PlayerStats.Any(stats => stats.PlayerId == coat.Owner.NetId &&
+            stats.RelicChoices.Any(relic => relic.wasPicked && relic.choice == coat.Id)) == true;
+
+    [HarmonyPatch(typeof(RelicModel), nameof(RelicModel.DynamicVars), MethodType.Getter)]
+    private static class CombatRoomLimit
+    {
+        private static decimal? originalLimit;
+
+        private static void Postfix(RelicModel __instance, DynamicVarSet __result)
+        {
+            if (__instance is not FurCoat coat) return;
+            DynamicVar combats = __result["Combats"];
+            IRunState? run = RunManager.Instance?.DebugOnlyGetState();
+            if (run is not null ? !Plugin.Supported(run) : !Configuration.Current.EnableMod)
+            {
+                if (originalLimit is { } original) combats.BaseValue = original;
+                return;
+            }
+
+            originalLimit ??= combats.BaseValue;
+            if (coat is { IsMutable: true, FurCoatActIndex: >= 0 } && coat.Owner is { } owner)
+            {
+                bool midAct = coat.FurCoatActIndex == 2 &&
+                    owner.RunState.MapPointHistory.ElementAtOrDefault(2)?.Skip(1).Any(entry =>
+                        entry.MapPointType == MapPointType.Ancient && WasPickedAt(entry, coat)) == true;
+                combats.BaseValue = RoomLimit(coat.FurCoatActIndex, midAct);
+                return;
+            }
+
+            combats.BaseValue = RoomLimit(run?.CurrentActIndex ?? -1,
+                run is { CurrentActIndex: 2 } && ExpandedMap.IsSecondAncient(run));
+        }
+    }
+
     internal static void PatchPreview(Harmony harmony)
     {
         var type = AccessTools.TypeByName("RandomVision.Services.FurCoatPreview");
@@ -803,7 +891,7 @@ internal static class MidActFurCoatPatch
         if (!ExpandedMap.IsSecondAncient(run)) return true;
 
         int originRow = ExpandedMap.SecondAncientRow(run.Map, run.CurrentActIndex);
-        int count = ModelDb.Relic<FurCoat>().DynamicVars["Combats"].IntValue;
+        int count = RoomLimit(run.CurrentActIndex, midAct: true);
         __result = SelectRooms(__0, run.Map, originRow, [], count).Select(point => point.coord).ToList();
         return false;
     }
@@ -811,14 +899,22 @@ internal static class MidActFurCoatPatch
     private static IEnumerable<MapPoint> SelectRooms(Player owner, ActMap map, int afterRow,
         IReadOnlyCollection<MapPoint> marked, int count)
     {
-        var candidates = map.GetAllMapPoints().Where(point => point.coord.row > afterRow &&
-            point.PointType == MapPointType.Monster && !marked.Contains(point) &&
+        if (count <= 0) return [];
+        // On load, other players' saved marks may exist before their map quests are restored.
+        var reserved = owner.RunState.Players.Where(player => player != owner).SelectMany(player => player.Relics)
+            .OfType<FurCoat>().Where(coat => coat.FurCoatActIndex == owner.RunState.CurrentActIndex)
+            .SelectMany(coat => coat.GetMarkedCoords() ?? []).ToHashSet();
+        var candidates = map.GetAllMapPoints().Where(point => IsEligible(point, afterRow) &&
+            !marked.Contains(point) && !reserved.Contains(point.coord) &&
             // RandomVision adds temporary Fur Coat clones with no acquisition act.
             !point.Quests.Any(quest => quest is FurCoat { FurCoatActIndex: >= 0 }))
             .OrderBy(point => point.coord.row).ThenBy(point => point.coord.col).ToList();
         candidates.UnstableShuffle(new Rng(owner, ModelDb.Relic<FurCoat>().Id, 0UL));
         return candidates.Take(count);
     }
+
+    private static bool IsEligible(MapPoint point, int afterRow) =>
+        point.coord.row > afterRow && point.PointType is MapPointType.Monster or MapPointType.Elite;
 
     private static bool Prefix(FurCoat __instance, ActMap map, ref ActMap __result)
     {
@@ -835,27 +931,34 @@ internal static class MidActFurCoatPatch
         var history = run.CurrentMapCoord == origin.coord
             ? run.CurrentMapPointHistoryEntry
             : run.GetHistoryEntryFor(new MapLocation(origin.coord, actIndex));
-        if (history?.PlayerStats.Any(stats => stats.PlayerId == owner.NetId &&
-            stats.RelicChoices.Any(relic => relic.wasPicked && relic.choice == __instance.Id)) != true)
-            return true;
+        if (!WasPickedAt(history, __instance)) return true;
 
-        bool IsEligible(MapPoint point) => point.coord.row > originRow && point.PointType == MapPointType.Monster;
         var previous = __instance.GetMarkedCoords();
         var marked = new List<MapPoint>();
         foreach (MapCoord coord in previous ?? [])
         {
             if (!map.HasPoint(coord) || map.GetPoint(coord) is not { } point) continue;
-            if (IsEligible(point))
+            if (IsEligible(point, originRow))
                 marked.Add(point);
             else if (point.Quests.Contains(__instance))
                 point.RemoveQuest(__instance);
         }
 
-        if (previous is null || marked.Count != previous.Count)
+        int desired = RoomLimit(actIndex, midAct: true);
+        if (marked.Count > desired)
         {
-            int currentRow = Math.Max(originRow, run.CurrentMapCoord?.row ?? originRow);
-            int desired = __instance.DynamicVars["Combats"].IntValue;
-            marked.AddRange(SelectRooms(owner, map, currentRow, marked, Math.Max(0, desired - marked.Count)));
+            var visited = SteamBranchCompatibility.VisitedMapCoords(run);
+            marked = marked.OrderByDescending(point => visited?.Contains(point.coord) == true).ToList();
+            foreach (MapPoint extra in marked.Skip(desired))
+                if (extra.Quests.Contains(__instance)) extra.RemoveQuest(__instance);
+            marked.RemoveRange(desired, marked.Count - desired);
+        }
+
+        int retained = marked.Count;
+        int currentRow = Math.Max(originRow, run.CurrentMapCoord?.row ?? originRow);
+        marked.AddRange(SelectRooms(owner, map, currentRow, marked, desired - retained));
+        if (previous is null || retained != previous.Count || marked.Count != retained)
+        {
             savedCols.SetValue(__instance, marked.Select(point => (int)point.coord.col).ToArray());
             savedRows.SetValue(__instance, marked.Select(point => point.coord.row).ToArray());
             coordsSet.SetValue(__instance, true);
@@ -1016,74 +1119,62 @@ internal static class InitialCombatHealthPatch
             combatState != room.CombatState || !initial.TryGetValue(room.CombatState, out var start) ||
             start.Applied) return;
         start.Applied = true;
-        int act = state.CurrentActIndex + 1;
-        Settings settings = Configuration.ForRun(state);
-        int bonus = room.Encounter.RoomType switch
-        {
-            RoomType.Monster when settings.EnableDynamicHealth && (state.CurrentRoomCount > 1 || !ExpandedMap.IsWeakX(state)) =>
-                BalanceRules.NormalBonus(act, EncounterNumber(state, room), settings.NormalHealthGrowth),
-            RoomType.Elite when settings.EnableDynamicHealth =>
-                BalanceRules.EliteBonus(act, EncounterNumber(state, room), settings.EliteHealthBonus,
-                    settings.EliteHealthGrowth, IsActOneGate(state)),
-            RoomType.Boss => BossHealthPatch.GetBonus(state, settings),
-            _ => 0
-        };
-        if (bonus == 0) return;
+        var (sharedBonus, bossBonus) = GetBonuses(state, room.Encounter);
+        if (sharedBonus == 0 && bossBonus == 0) return;
         foreach (Creature enemy in start.Enemies)
         {
             if (!room.CombatState.Enemies.Contains(enemy) || enemy.IsDead) continue;
             bool atFullHealth = enemy.CurrentHp == enemy.MaxHp;
-            enemy.SetMaxHpInternal(BalanceRules.ScaleHealth(enemy.MaxHp, bonus));
+            enemy.SetMaxHpInternal(BalanceRules.ScaleHealth(enemy.MaxHp, sharedBonus, bossBonus));
             if (atFullHealth) enemy.SetCurrentHpInternal(enemy.MaxHp);
         }
     }
 
-    private static bool IsActOneGate(IRunState state) =>
-        state.CurrentActIndex == 0 && ExpandedMap.IsExpanded(state.Map) &&
-        state.CurrentMapPoint is { PointType: MapPointType.Elite } point &&
-        point.coord.row + 1 == MapGenerator.ActOneGateFloor &&
-        point.parents.Any(parent => parent.PointType == MapPointType.Treasure);
-
-    private static int EncounterNumber(RunState state, CombatRoom room)
+    internal static (int Shared, int Boss) GetBonuses(IRunState state, EncounterModel encounter)
     {
-        var history = state.MapPointHistory.ElementAtOrDefault(state.CurrentActIndex);
-        if (history is null) return 1;
-        RoomType type = room.Encounter.RoomType;
-        int count = 0;
-        for (int i = 0; i < history.Count; i++)
-        {
-            bool skipBaseRoom = type == RoomType.Monster && i < state.VisitedMapCoords.Count &&
-                history[i].MapPointType == MapPointType.Monster && ExpandedMap.IsWeakX(state, state.VisitedMapCoords[i]);
-            var rooms = history[i].Rooms;
-            for (int j = skipBaseRoom ? 1 : 0; j < rooms.Count; j++)
-                if (rooms[j].RoomType == type && rooms[j].MonsterIds.Count != 0) count++;
-        }
+        Settings settings = Configuration.ForRun(state);
+        if (!settings.EnableDynamicHealth || encounter is { RoomType: RoomType.Monster, IsWeak: true }) return default;
 
-        // Vanilla records the current room and its initial monsters before this hook.
-        // Direct room entries without a history row still get a local encounter number.
-        var current = history.LastOrDefault()?.Rooms.LastOrDefault();
-        return current is not null && current.RoomType == type && current.ModelId == room.ModelId &&
-            current.MonsterIds.Count != 0 ? Math.Max(1, count) : count + 1;
+        // The game records TurnsTaken on victory. The room being entered still has no turn count.
+        int normal = 0, elite = 0, boss = 0;
+        foreach (var room in state.MapPointHistory.Take(state.CurrentActIndex + 1)
+            .SelectMany(act => act).SelectMany(point => point.Rooms))
+        {
+            if (room.TurnsTaken <= 0 || room.MonsterIds.Count == 0) continue;
+            switch (room.RoomType)
+            {
+                case RoomType.Monster when room.ModelId is not { } id ||
+                    ModelDb.GetByIdOrNull<EncounterModel>(id)?.IsWeak != true:
+                    normal++;
+                    break;
+                case RoomType.Elite:
+                    elite++;
+                    break;
+                case RoomType.Boss:
+                    boss++;
+                    break;
+            }
+        }
+        int bossBonus = encounter.RoomType == RoomType.Boss
+            ? BalanceRules.BossHealthBonus(BossProgression.PreviousWinsInAct(state))
+            : 0;
+        return (BalanceRules.HealthBonus(settings, normal, elite, boss), bossBonus);
     }
 }
 
 [HarmonyPatch(typeof(TestSubject), "Revive")]
 internal static class BossHealthPatch
 {
-    internal static int GetBonus(IRunState state, Settings settings)
-    {
-        bool isFinalBoss = state.CurrentActIndex == 2 && ExpandedMap.IsExpanded(state.Map) &&
-            state.CurrentMapPoint == state.Map.BossMapPoint;
-        return settings.BossBonus(state.CurrentActIndex + 1, isFinalBoss);
-    }
-
     private static void Prefix(TestSubject __instance, ref int baseRespawnHp)
     {
         var combat = __instance.CombatState;
         IRunState state = combat.RunState;
         // The native phase passes a fresh fixed base HP and performs its own revive.
-        if (__instance.Creature.IsDead && combat.Encounter?.RoomType == RoomType.Boss && Plugin.Supported(state))
-            baseRespawnHp = BalanceRules.ScaleHealth(baseRespawnHp, GetBonus(state, Configuration.ForRun(state)));
+        if (__instance.Creature.IsDead && combat.Encounter is { RoomType: RoomType.Boss } encounter && Plugin.Supported(state))
+        {
+            var (sharedBonus, bossBonus) = InitialCombatHealthPatch.GetBonuses(state, encounter);
+            baseRespawnHp = BalanceRules.ScaleHealth(baseRespawnHp, sharedBonus, bossBonus);
+        }
     }
 }
 
@@ -1529,7 +1620,7 @@ internal static class AlignNodesPatch
     }
 }
 
-internal sealed record MapViewport(float[] RowOffsets, float UpperScroll, Vector2 PointInset)
+internal sealed record MapViewport(float[] RowOffsets, Vector2 PointInset, Control Container, NMapPoint Portal)
 {
     private static readonly ConditionalWeakTable<NMapScreen, MapViewport> views = new();
 
@@ -1538,16 +1629,40 @@ internal sealed record MapViewport(float[] RowOffsets, float UpperScroll, Vector
 
     internal static void Set(NMapScreen screen, Control container, NMapPoint top, float[] rowOffsets, Vector2 pointInset)
     {
-        // Convert the portal center and one unit of container travel into the same UI coordinates.
-        // This accounts for the original scene anchors and viewport scaling.
-        Transform2D screenSpace = screen.GetGlobalTransformWithCanvas().AffineInverse();
-        Vector2 portal = screenSpace * (top.GetGlobalTransformWithCanvas() * (top.Size * 0.5f));
-        Transform2D containerParent = screenSpace * container.GetParent<Control>().GetGlobalTransformWithCanvas();
-        float yPerUnit = (containerParent * Vector2.Down - containerParent.Origin).Y;
-        const float PortalTopMargin = 158f;
-        float upper = container.Position.Y + (PortalTopMargin - portal.Y) / yPerUnit;
         views.Remove(screen);
-        views.Add(screen, new MapViewport(rowOffsets, Math.Max(upper, -600f), pointInset));
+        views.Add(screen, new MapViewport(rowOffsets, pointInset, container, top));
+    }
+
+    internal float GetUpperScroll(NMapScreen screen)
+    {
+        Transform2D screenSpace = screen.GetGlobalTransformWithCanvas().AffineInverse();
+        Transform2D portalSpace = screenSpace * Portal.GetGlobalTransformWithCanvas();
+        float portalCenter = (portalSpace * (Portal.Size * 0.5f)).Y;
+        float margin = 158f;
+        if (NRun.Instance?.GlobalUi.RelicInventory is { } inventory && inventory.IsVisibleInTree())
+        {
+            // The original flow container reports its wrapped height after layout, in its parent's space.
+            var inventoryParent = screenSpace * inventory.GetParent<CanvasItem>().GetGlobalTransformWithCanvas();
+            float relicBottom = (inventoryParent * inventory.GetBottomOfInventory()).Y;
+            float portalHalfHeight = Math.Abs(portalCenter - portalSpace.Origin.Y);
+            margin = Math.Max(margin, relicBottom + portalHalfHeight + 16f);
+        }
+        return Math.Max(Container.Position.Y + (margin - portalCenter) / YPerScrollUnit(screenSpace), -600f);
+    }
+
+    internal float GetCenteredScroll(NMapScreen screen, NMapPoint point)
+    {
+        Transform2D screenSpace = screen.GetGlobalTransformWithCanvas().AffineInverse();
+        Transform2D pointSpace = screenSpace * point.GetGlobalTransformWithCanvas();
+        float pointY = (pointSpace * (point.Size * 0.5f)).Y;
+        float target = Container.Position.Y + (screen.Size.Y * 0.5f - pointY) / YPerScrollUnit(screenSpace);
+        return Math.Clamp(target, -600f, GetUpperScroll(screen));
+    }
+
+    private float YPerScrollUnit(Transform2D screenSpace)
+    {
+        Transform2D parent = screenSpace * Container.GetParent<Control>().GetGlobalTransformWithCanvas();
+        return (parent * Vector2.Down - parent.Origin).Y;
     }
 }
 
@@ -1594,7 +1709,7 @@ internal static class MapPaperPatch
         if (!papers.TryGetValue(__instance, out var paper)) return;
         var parentSpace = __instance.GetParent<Control>().GetGlobalTransform().AffineInverse();
         float portalY = (parentSpace * (paper.Portal.GetGlobalTransform() * (paper.Portal.Size * 0.5f))).Y;
-        float extraHeight = Math.Max(0f, __instance.Position.Y - portalY + 120f);
+        float extraHeight = Math.Max(0f, __instance.Position.Y - portalY + 176f);
         float height = __instance.Size.Y;
         if (height <= 0f) return;
 
@@ -1707,7 +1822,7 @@ internal static class TopScrollPatch
     }
 
     private static float GetUpperLimit(NMapScreen screen) =>
-        MapViewport.TryGet(screen, out var viewport) ? viewport!.UpperScroll : 1800f;
+        MapViewport.TryGet(screen, out var viewport) ? viewport!.GetUpperScroll(screen) : 1800f;
 }
 
 [HarmonyPatch(typeof(NMapScreen), nameof(NMapScreen.Open))]
@@ -1720,7 +1835,8 @@ internal static class RecenterMapPatch
     {
         if (__state || !ExpandedMap.IsExpanded(____map) || ____runState.CurrentMapCoord is not { row: > 0 } coord ||
             !MapViewport.TryGet(__instance, out var viewport)) return;
-        float y = Math.Min(-600f + viewport!.RowOffsets[coord.row], viewport.UpperScroll);
+        float upper = viewport!.GetUpperScroll(__instance);
+        float y = coord == ____map.BossMapPoint.coord ? upper : Math.Min(-600f + viewport.RowOffsets[coord.row], upper);
         ____targetDragPos = ____mapContainer.Position = new Vector2(0f, y);
     }
 }

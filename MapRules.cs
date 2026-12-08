@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Text.Json.Serialization;
 
 namespace SpireRecharted;
 
@@ -6,6 +7,8 @@ internal enum Room { Ancient, Monster, Elite, Rest, Shop, Treasure, Unknown, Bos
 
 internal static class BalanceRules
 {
+    public const float ExtraBossRareChance = 0.25f;
+
     public static int SecondAncientHeal(int maxHp, int currentHp) =>
         (int)Math.Ceiling((maxHp - currentHp) * 0.30m);
 
@@ -21,38 +24,34 @@ internal static class BalanceRules
         };
 
     public static int AncientSkipGold(int act, ulong runSeed, ulong playerId, bool isOpening = false) =>
-        50 + new MapRandom(runSeed ^ 0x5EC60DUL ^ ((ulong)act << 48) ^ playerId ^
-            (isOpening ? 0xA11C0EUL : 0UL)).Next(26);
+        75 + new MapRandom(runSeed ^ 0x5EC60DUL ^ ((ulong)act << 48) ^ playerId ^
+            (isOpening ? 0xA11C0EUL : 0UL)).Next(46);
 
-    public static int NormalBonus(int act, int encounter, int growth = 4) =>
-        growth * Math.Max(0, encounter - (act == 1 ? 3 : 2));
-    public static int EliteBonus(int act, int encounter, int initial = 10, int growth = 6,
-        bool isActOneGate = false)
-    {
-        if (act == 1)
-            return isActOneGate ? 0 : initial + growth * (encounter - 1);
-        return encounter == 1 ? initial : 20 * (encounter - 1);
-    }
-    public static int ScaleHealth(int baseHp, int bonusPercent) =>
-        (int)Math.Min(999999999m, Math.Ceiling(baseHp * (100m + bonusPercent) / 100m));
+    public static int HealthBonus(Settings settings, int normalWins, int eliteWins, int bossWins) =>
+        settings.EnableDynamicHealth
+            ? settings.NormalHealthGain * normalWins + settings.EliteHealthGain * eliteWins + settings.BossHealthGain * bossWins
+            : 0;
+    public static int BossHealthBonus(int previousBossWinsInAct) => 5 * previousBossWinsInAct;
+
+    public static int ScaleHealth(int baseHp, int bonusPercent, int bossBonusPercent = 0) =>
+        (int)Math.Min(999999999m, Math.Ceiling(baseHp * (100m + bonusPercent) * (100m + bossBonusPercent) / 10000m));
 }
 
 internal sealed record Settings
 {
     internal const int MaxPercent = 200;
+    internal const int MinShopFloorGap = 2;
+    internal const int MaxShopFloorGap = 4;
     public bool EnableMod { get; init; } = true;
     public bool EnableExpandedMaps { get; init; } = true;
     public bool EnableExtraAncients { get; init; } = true;
     public bool EnableDynamicHealth { get; init; } = true;
-    public int NormalHealthGrowth { get; init; } = 4;
-    public int EliteHealthBonus { get; init; } = 10;
-    public int EliteHealthGrowth { get; init; } = 6;
-    public bool EnableBossHealth { get; init; } = true;
-    public int ActOneBossHealthBonus { get; init; } = 10;
-    public int ActTwoBossHealthBonus { get; init; } = 15;
-    public int ActThreeBossHealthBonus { get; init; } = 20;
+    public int NormalHealthGain { get; init; } = 1;
+    public int EliteHealthGain { get; init; } = 2;
+    public int BossHealthGain { get; init; } = 5;
     public int ActOneFloors { get; init; } = 27;
     public int MapColumns { get; init; } = 5;
+    public int ShopFloorGap { get; init; } = 3;
     public int[] PoisonPercent { get; init; } = [1, 1, 1];
     public int[] ActOneLongColumnWeights { get; init; } = [1, 1, 1];
     public int ThirdBossPercent { get; init; } = 20;
@@ -66,13 +65,22 @@ internal sealed record Settings
     public bool LogMaps { get; init; }
     public bool LogCheckpoints { get; init; }
     public int SeedRollFunctionKey { get; init; } = 6;
+    public int EffectiveSoloPlayers { get; init; } = 1;
+    public int EffectiveDuoPlayers { get; init; } = 2;
+    public int EffectiveTrioPlayers { get; init; } = 3;
+    public int EffectiveQuartetPlayers { get; init; } = 4;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public EffectiveParty? LockedEffectiveParty { get; init; }
 
-    public int BossBonus(int act, bool isFinalBoss = false) => !EnableBossHealth ? 0 : act switch
+    internal Settings LockForNewParty(int actual) => this with
     {
-        1 => ActOneBossHealthBonus,
-        2 => ActTwoBossHealthBonus,
-        3 => ActThreeBossHealthBonus + (isFinalBoss ? 15 : 0),
-        _ => throw new ArgumentOutOfRangeException(nameof(act))
+        LockedEffectiveParty = actual is >= 1 and <= 4 ? new EffectiveParty(actual, actual switch
+        {
+            1 => EffectiveSoloPlayers,
+            2 => EffectiveDuoPlayers,
+            3 => EffectiveTrioPlayers,
+            _ => EffectiveQuartetPlayers
+        }) : null
     };
 
     private static int[] DefaultXWeights() => [20, 30, 20, 20, 10];
@@ -84,12 +92,16 @@ internal sealed record Settings
 
     public void Validate()
     {
+        if (EffectiveSoloPlayers is < 1 or > 8 || EffectiveDuoPlayers is < 1 or > 8 ||
+            EffectiveTrioPlayers is < 1 or > 8 || EffectiveQuartetPlayers is < 1 or > 8 ||
+            LockedEffectiveParty is { } party && (party.Actual is < 1 or > 4 || party.Effective is < 1 or > 8))
+            throw new InvalidDataException("Effective player counts must be between 1 and 8 for a party of 1 to 4.");
         static bool Weights(int[]? values, int size) =>
             values is not null && values.Length == size && values.All(x => x is >= 0 and <= 10000) && values.Sum() > 0;
-        int[] percentages = [NormalHealthGrowth, EliteHealthBonus, EliteHealthGrowth,
-            ActOneBossHealthBonus, ActTwoBossHealthBonus, ActThreeBossHealthBonus];
+        int[] percentages = [NormalHealthGain, EliteHealthGain, BossHealthGain];
         if (percentages.Any(value => !IsValidPercent(value)) ||
             ActOneFloors is < 17 or > 36 || MapColumns is not (5 or 7) ||
+            ShopFloorGap is < MinShopFloorGap or > MaxShopFloorGap ||
             ExtraRoutesPerSection is < 0 or > 20 ||
             ThirdBossPercent is < 0 or > 100 || DiagonalPercent is < 0 or > 100 ||
             !Weights(ActOneLongColumnWeights, 3) || !Weights(XWeights, 5) ||
@@ -147,6 +159,7 @@ internal sealed class Layout(int act, int floors, int columns, int longColumn, b
     public bool Spoils { get; } = spoils && !compass;
     public bool Poison { get; set; }
     public bool SwarmingElites { get; init; }
+    public bool RareLongCombat { get; init; }
     public bool ExtraAncients { get; init; } = true;
     public Site Start => Sites[new Cell(1, Columns / 2)];
     public Site FinalBoss => Sites[new Cell(Floors, LongColumn)];
@@ -200,10 +213,17 @@ internal sealed class Layout(int act, int floors, int columns, int longColumn, b
 internal static class MapGenerator
 {
     internal const int VanillaEliteFloor = 7;
+    internal const int ActTwoEarlyEliteLastFloor = 8;
     internal const int ActOneOpeningFights = 3;
     internal const int ActOneGateFloor = 9;
     internal const int ActThreeGateFloor = 8;
     internal const int ActOneTreasureFloor = 8;
+    internal const int MinShopsPerAct = 4;
+    internal const int MaxShopsPerAct = 5;
+    private const int RareLongCombatPercent = 1;
+    private const int RareCombatStreakLimit = 6;
+    private const int EarlyCombatStreakLimit = 3;
+    private const int LateCombatStreakLimit = 2;
     internal static int SwarmingEliteNodes(int act) => act == 3 ? 6 : 10;
     internal static int PoisonEliteLimit(int act) => act == 1 ? 6 : 4;
     internal static int TreasureFloor(int act) => act == 1 ? ActOneTreasureFloor : act == 2 ? 10 : 11;
@@ -248,7 +268,6 @@ internal static class MapGenerator
         Room.Rest, Room.Boss, Room.Boss
     ];
     internal static IReadOnlyList<Room> CompassSequence(int act) => act == 3 ? ActThreeCompassRooms : CompassRooms;
-    private static readonly Room[] ordinary = [Room.Monster, Room.Unknown, Room.Rest, Room.Shop];
     private static readonly Room[] special = [Room.Rest, Room.Shop, Room.Rest, Room.Monster, Room.Elite];
 
     public static Layout Generate(ulong seed, int act, Settings settings, bool compass = false, bool spoils = false, bool swarmingElites = false)
@@ -256,7 +275,9 @@ internal static class MapGenerator
         if (act is < 1 or > 3) throw new ArgumentOutOfRangeException(nameof(act));
         var random = new MapRandom(seed ^ ((ulong)act << 59));
         bool poison = random.Chance(settings.PoisonPercent[act - 1]);
-        bool thirdBoss = act == 1 && random.Chance(settings.ThirdBossPercent);
+        bool rareLongCombat = new MapRandom(seed ^ 0xC0AB471UL ^ ((ulong)act << 59)).Chance(RareLongCombatPercent);
+        bool thirdBoss = act == 1 && random.Chance(settings.ThirdBossPercent) ||
+            act == 2 && !compass && new MapRandom(seed ^ 0xAC720B055UL).Chance(settings.ThirdBossPercent);
         int columns = settings.MapColumns;
         int center = columns / 2;
         int longest = act == 1 && settings.ActOneLongColumnWeights.Length == 3
@@ -265,15 +286,17 @@ internal static class MapGenerator
         Layout? bestFallback = null;
         int bestEliteCount = -1;
         int bestCoverage = -1;
-        int attempts = swarmingElites && settings.ExtraRoutesPerSection > 0 ? 160 : 48;
+        int attempts = (swarmingElites && settings.ExtraRoutesPerSection > 0) || act == 1 && settings.ActOneFloors < 20 ? 160 : 48;
         for (int attempt = 0; attempt < attempts; attempt++)
         {
-            Layout map = Build(act, columns, longest, settings, random, compass && act is 2 or 3, spoils, poison, thirdBoss, swarmingElites);
+            Layout map = Build(act, columns, longest, settings, random, compass && act is 2 or 3, spoils, poison,
+                thirdBoss, swarmingElites, rareLongCombat);
             reason = MapValidator.Error(map);
             if (reason is not null) continue;
             if (map.Poison)
             {
-                int elitesOnSpine = map.Sites.Values.Count(site => site.Room == Room.Elite && !site.IsX);
+                int elitesOnSpine = map.Sites.Values.Count(site => site.Room == Room.Elite && !site.IsX &&
+                    (act != 1 || site.Cell.Floor != ActOneGateFloor)) + (act == 1 ? 1 : 0);
                 if (elitesOnSpine == PoisonEliteLimit(act)) return map;
                 if (elitesOnSpine > bestEliteCount)
                 {
@@ -314,7 +337,7 @@ internal static class MapGenerator
     }
 
     private static Layout Build(int act, int columns, int longCol, Settings s, MapRandom rng, bool compass, bool spoils,
-        bool poison, bool thirdBoss, bool swarmingElites)
+        bool poison, bool thirdBoss, bool swarmingElites, bool rareLongCombat)
     {
         IReadOnlyList<Room> compassRooms = CompassSequence(act);
         int n = compass ? compassRooms.Count : act switch { 1 => s.ActOneFloors, 2 => 27, _ => 23 };
@@ -322,6 +345,7 @@ internal static class MapGenerator
         {
             Poison = poison && !compass && !swarmingElites,
             SwarmingElites = swarmingElites && !compass,
+            RareLongCombat = rareLongCombat && !compass,
             ExtraAncients = s.EnableExtraAncients
         };
         Cell At(int floor, int col) => new(floor, col);
@@ -347,6 +371,7 @@ internal static class MapGenerator
         int early = act == 2 ? VanillaEliteFloor + rng.Next(2) : 0;
         Cell? earlyElite = null;
         Cell? earlyBypass = null;
+        bool spreadActTwo = act == 2 && s.ExtraRoutesPerSection > 0 && rng.Chance(70);
         if (act == 1)
         {
             Cell elite = At(ActOneGateFloor, center - 1 + rng.Next(3));
@@ -356,14 +381,19 @@ internal static class MapGenerator
         if (act == 2)
         {
             int col = center - 1 + rng.Next(3);
-            anchors.Add(At(early - 1, col));
             earlyElite = At(early, col + (rng.Chance(50) ? -1 : 1));
-            earlyBypass = At(early, col);
             anchors.Add(earlyElite.Value);
-            anchors.Add(At(early + 1, col));
             map.Place(earlyElite.Value, Room.Elite);
-            map.Place(earlyBypass.Value, Room.Unknown);
-            Link(At(early - 1, col), earlyBypass.Value, At(early + 1, col));
+            if (!spreadActTwo)
+            {
+                Cell before = At(early - 1, col);
+                Cell after = At(early + 1, col);
+                earlyBypass = At(early, col);
+                anchors.Add(before);
+                anchors.Add(after);
+                map.Place(earlyBypass.Value, Room.Unknown);
+                Link(before, earlyBypass.Value, after);
+            }
         }
         if (act == 3)
         {
@@ -387,11 +417,11 @@ internal static class MapGenerator
         {
             int earliest = Math.Min(14, n - 6);
             // Keep exploration rooms between the early Boss and the final approach's rest site.
-            int last = Math.Max(earliest, n - (map.SwarmingElites ? 7 : 5));
+            int last = Math.Max(earliest, Math.Min(ExplorationEnd(map) - 2, n - (map.SwarmingElites ? 7 : 5)));
             int first = earliest + rng.Next(last - earliest + 1);
             int col = longCol == 0 ? 1 : longCol == rightEdge ? rightEdge - 1 :
                 center + (rng.Chance(50) ? -1 : 1);
-            if (columns == 7)
+            if (act == 1 && columns == 7)
             {
                 // Leave enough steps to reach the optional Boss from the elite and its onward path from the Boss.
                 int fromGate = first - ActOneGateFloor;
@@ -441,8 +471,13 @@ internal static class MapGenerator
             }
             AddLocalBranches(map, baseline, s, rng);
         }
-        if (earlyElite is Cell eliteCell && earlyBypass is Cell bypassCell)
-            lowPath[lowPath.IndexOf(eliteCell)] = bypassCell;
+        if (earlyElite is Cell eliteCell)
+        {
+            if (earlyBypass is Cell bypassCell)
+                lowPath[lowPath.IndexOf(eliteCell)] = bypassCell;
+            else
+                AddActTwoBypass(map, lowPath, eliteCell, s.DiagonalPercent, rng);
+        }
 
         Cell firstBoss = At(n - (act == 3 ? 1 : 2), longCol);
         Cell beforeFinal = At(n - 1, longCol);
@@ -493,6 +528,8 @@ internal static class MapGenerator
                 }
             }
 
+            if (s.ExtraRoutesPerSection > 0 && rng.Chance(70))
+                SpreadActOneElites(map, gate, lowPath, spine, treasures, s.DiagonalPercent, rng);
 
             // The first step after Neow is always a fight. Give unknown rooms extra weight for the next two steps.
             int[] openingWeights = [s.RoomWeights[0][0] + 1, 2 * (s.RoomWeights[0][1] + 1)];
@@ -524,8 +561,13 @@ internal static class MapGenerator
                 3 => ActThreeGateFloor,
                 _ => VanillaEliteFloor
             };
+            if (s.ExtraRoutesPerSection == 0)
+            {
+                AddRequiredEliteBypasses(map, spine, lowPath, firstEliteFloor, desired - 1, rng);
+                low = lowPath.ToHashSet();
+            }
             var candidates = spine.Where(c => c.Floor >= firstEliteFloor && !map.At(c).Fixed &&
-                c.Floor != early && !low.Contains(c)).ToList();
+                (act != 2 || c.Floor > ActTwoEarlyEliteLastFloor) && !low.Contains(c)).ToList();
             void ExcludeEliteNeighbors(Site elite) => candidates.RemoveAll(cell =>
             {
                 Site candidate = map.Sites[cell];
@@ -546,29 +588,191 @@ internal static class MapGenerator
             }
         }
 
-        foreach (Site site in map.Sites.Values.OrderBy(p => p.Cell.Floor).ThenBy(p => p.Cell.Col))
-        {
-            if (site.Fixed) continue;
-            int[] weights = (int[])s.RoomWeights[act - 1].Clone();
-            weights[4] = 0;
-            if (site.Cell.Floor <= 3) weights[2] = weights[3] = 0;
-            foreach (int index in new[] { 2, 3 })
-            {
-                if (map.Sites.Values.Any(parent => parent.Room == ordinary[index] && parent.Children.Contains(site)))
-                    weights[index] = 0;
-            }
-            if (site.Children.Any(child => child is { Fixed: true, Room: Room.Rest } ||
-                child.Children.Any(next => next.Room == Room.Boss)))
-                weights[2] = 0;
-            if (low.Contains(site.Cell) && (site.Cell.Floor % 3 != 2)) weights[0] = 0;
-            if (weights.Sum() == 0) weights[low.Contains(site.Cell) ? 1 : 0] = 1;
-            Room rolled = ordinary[rng.Weighted(weights)];
-            if (site.Cell.Floor == 2)
-                map.Place(site.Cell, Room.Monster);
-            else
-                site.Room = rolled;
-        }
+        foreach (Site site in map.Sites.Values.Where(site => site.Cell.Floor == 2))
+            map.Place(site.Cell, Room.Monster);
+        PlaceExplorationRooms(map, s.RoomWeights[act - 1], s.ShopFloorGap, low, rng);
         return map;
+    }
+
+    private static void AddRequiredEliteBypasses(Layout map, List<Cell> spine, List<Cell> lowPath,
+        int firstEliteFloor, int count, MapRandom rng)
+    {
+        // A zero branch budget still needs a late elite and a route that can avoid it.
+        var sites = Enumerable.Range(1, spine.Count - 2)
+            .Where(i => spine[i].Floor >= firstEliteFloor && !map.Sites[spine[i]].Fixed)
+            .OrderByDescending(i => spine[i].Floor > map.Floors / 2)
+            .ThenBy(_ => rng.Next(int.MaxValue)).ToArray();
+        var low = lowPath.ToHashSet();
+        foreach (int i in sites)
+        {
+            Cell slot = spine[i], before = spine[i - 1], after = spine[i + 1];
+            if (!low.Contains(slot) || !low.Contains(before) || !low.Contains(after) ||
+                map.Sites[before].Room == Room.Elite || map.Sites[after].Room == Room.Elite)
+                continue;
+            int left = Math.Max(0, Math.Max(before.Col, after.Col) - 1);
+            int right = Math.Min(map.Columns - 1, Math.Min(before.Col, after.Col) + 1);
+            foreach (int column in Enumerable.Range(left, right - left + 1))
+            {
+                Cell bypass = new(slot.Floor, column);
+                if (map.Sites.ContainsKey(bypass) || !map.TryPath([before, bypass, after])) continue;
+                lowPath[lowPath.IndexOf(slot)] = bypass;
+                low.Remove(slot);
+                low.Add(bypass);
+                if (--count == 0) return;
+                break;
+            }
+        }
+    }
+
+    private static void SpreadActOneElites(Layout map, Cell gate, List<Cell> lowPath, List<Cell> spine, Site[] chests,
+        int diagonal, MapRandom rng)
+    {
+        Site originalElite = map.Sites[gate];
+        Cell reservedChest = lowPath.Single(cell => cell.Floor == ActOneTreasureFloor);
+        Cell spineChest = spine.Single(cell => cell.Floor == ActOneTreasureFloor);
+        int nextBoss = map.Sites.Values.Where(site => site.Room == Room.Boss).Min(site => site.Cell.Floor);
+        foreach (Site chest in chests.OrderBy(site => site.Cell.Col))
+        {
+            var elite = new Cell(ActOneGateFloor, chest.Cell.Col);
+            if (chest.Cell == reservedChest || map.Poison && chest.Cell == spineChest ||
+                map.Sites.ContainsKey(elite)) continue;
+
+            var destinations = map.Sites.Values.Where(site => site.Cell.Floor >= gate.Floor + 1 &&
+                site.Cell.Floor <= gate.Floor + 3 && site.Cell.Floor < nextBoss &&
+                Math.Abs(site.Cell.Col - elite.Col) <= site.Cell.Floor - elite.Floor)
+                .OrderBy(site => Math.Abs(site.Cell.Col - elite.Col)).ThenByDescending(site => site.Cell.Floor).ToArray();
+            foreach (Site destination in destinations)
+            {
+                var continuation = Bridge(map, elite, destination.Cell, diagonal, rng);
+                if (!map.TryPath([chest.Cell, .. continuation])) continue;
+                map.Place(elite, Room.Elite);
+                chest.Children.Remove(originalElite);
+                break;
+            }
+        }
+    }
+
+    private static void AddActTwoBypass(Layout map, List<Cell> lowPath, Cell elite, int diagonal, MapRandom rng)
+    {
+        int start = lowPath.IndexOf(elite) - 3;
+        int finish = start + 5;
+        Cell[]? best = null;
+        int bestScore = -1;
+        for (int attempt = 0; attempt < 32; attempt++)
+        {
+            Cell[] route = Bridge(map, lowPath[start], lowPath[finish], diagonal, rng);
+            if (route.Contains(elite) || !map.CanAddPath(route)) continue;
+            int score = route.Skip(1).SkipLast(1).Count(cell => !map.Sites.ContainsKey(cell)) +
+                Math.Abs(route[3].Col - elite.Col);
+            if (score <= bestScore) continue;
+            best = route;
+            bestScore = score;
+        }
+        if (best is null || !map.TryPath(best)) return;
+
+        // The unknown is offset from the elite floor. Prefer a room that lies off the main route.
+        var questions = new[] { best[2], best[4] };
+        int offset = rng.Next(2);
+        if (questions[offset].Col == lowPath[start + 2 + 2 * offset].Col) offset = 1 - offset;
+        map.Place(questions[offset], Room.Unknown);
+        for (int i = 1; i < best.Length - 1; i++) lowPath[start + i] = best[i];
+    }
+
+    private static void PlaceExplorationRooms(Layout map, int[] weights, int shopFloorGap, HashSet<Cell> lowPath, MapRandom rng)
+    {
+        var ordered = map.Sites.Values.OrderBy(site => site.Cell.Floor).ThenBy(site => site.Cell.Col).ToArray();
+        var open = ordered.Where(site => !site.Fixed).OrderBy(_ => rng.Next(int.MaxValue)).ToArray();
+        var parents = ordered.SelectMany(site => site.Children.Select(child => (Child: child, Parent: site)))
+            .ToLookup(pair => pair.Child, pair => pair.Parent);
+        foreach (Site site in open) site.Room = Room.Monster;
+        PlaceShops(map, open, shopFloorGap, rng);
+
+        int total = Math.Max(1, weights[0] + weights[1] + weights[2] + weights[3]);
+        int Budget(int weight) => (open.Length * weight + total / 2) / total;
+        bool RepeatsSibling(Site site, Room room) =>
+            parents[site].Any(parent => parent.Children.Any(sibling => sibling != site && sibling.Room == room));
+
+        foreach (Site rest in open.Where(site => site.Room == Room.Monster && site.Cell.Floor >= 4 &&
+            !parents[site].Any(parent => parent.Room == Room.Rest) && !RepeatsSibling(site, Room.Rest) &&
+            !site.Children.Any(child => child.Room == Room.Rest || child.Children.Any(next => next.Room == Room.Boss)))
+            .Take(Budget(weights[2])))
+            rest.Room = Room.Rest;
+
+        // Reserve space for fixed fights before deciding whether an ordinary room can stay a fight.
+        int firstElite = ordered.First(site => site.Room == Room.Elite).Cell.Floor;
+        var fixedAfter = new Dictionary<Site, int>();
+        foreach (Site site in ordered.Reverse())
+            fixedAfter[site] = site.Children.Where(child => child.Fixed && child.Room is Room.Monster or Room.Elite)
+                .Select(child => 1 + fixedAfter[child]).DefaultIfEmpty().Max();
+
+        var streaks = new Dictionary<Site, int>();
+        int placedUnknowns = 0;
+        foreach (Site site in ordered)
+        {
+            if (site.Room is not (Room.Monster or Room.Elite)) continue;
+            int streak = streaks.GetValueOrDefault(site) + 1;
+            int locked = fixedAfter[site];
+            int limit = map.RareLongCombat ? RareCombatStreakLimit : site.Cell.Floor + locked >= firstElite
+                ? LateCombatStreakLimit : EarlyCombatStreakLimit;
+            bool repeatsMonster = !map.RareLongCombat && site.Cell.Floor >= firstElite &&
+                (parents[site].Any(parent => parent.Room == Room.Monster) ||
+                 site.Children.Any(child => child.Fixed && child.Room == Room.Monster));
+            if (!site.Fixed && (streak + locked > limit || repeatsMonster || lowPath.Contains(site.Cell) && site.Cell.Floor % 3 != 2))
+            {
+                site.Room = Room.Unknown;
+                placedUnknowns++;
+                continue;
+            }
+            foreach (Site child in site.Children)
+                if (streak > streaks.GetValueOrDefault(child)) streaks[child] = streak;
+        }
+
+        foreach (Site unknown in open.Where(site => site.Room == Room.Monster && !RepeatsSibling(site, Room.Unknown))
+            .Take(Math.Max(0, Budget(weights[1]) - placedUnknowns)))
+            unknown.Room = Room.Unknown;
+    }
+
+    private static void PlaceShops(Layout map, Site[] open, int gap, MapRandom rng)
+    {
+        // Count the intermission shop if the fixed Boss route already has one.
+        int[] fixedFloors = map.Sites.Values.Where(site => site.Room == Room.Shop).Select(site => site.Cell.Floor).ToArray();
+        int wanted = MinShopsPerAct + rng.Next(MaxShopsPerAct - MinShopsPerAct + 1) - fixedFloors.Length;
+        var (candidates, latestFloors) = Reserve(gap);
+        while (latestFloors.Count + fixedFloors.Length < MinShopsPerAct && gap > Settings.MinShopFloorGap)
+        {
+            // Keep the requested spacing whenever it can fit at least four shops.
+            gap--;
+            (candidates, latestFloors) = Reserve(gap);
+        }
+
+        (Site[] Candidates, Stack<int> LatestFloors) Reserve(int spacing)
+        {
+            var available = open.Where(site => site.Cell.Floor >= 4 &&
+                fixedFloors.All(floor => Math.Abs(site.Cell.Floor - floor) >= spacing)).ToArray();
+            // Choose the latest valid floors first to reserve enough space for all shops.
+            var floors = new Stack<int>();
+            int latest = map.Floors + spacing;
+            foreach (int floor in available.Select(site => site.Cell.Floor).Distinct().OrderDescending())
+            {
+                if (floors.Count >= wanted) break;
+                if (latest - floor < spacing) continue;
+                floors.Push(floor);
+                latest = floor;
+            }
+            return (available, floors);
+        }
+
+        int count = latestFloors.Count;
+        int earliest = 4;
+        for (int i = 0; i < count; i++)
+        {
+            int target = 4 + (ExplorationEnd(map) - 4) * (2 * i + 1) / (2 * count) + rng.Next(3) - 1;
+            int upper = latestFloors.Pop();
+            Site shop = candidates.Where(site => site.Cell.Floor >= earliest && site.Cell.Floor <= upper)
+                .MinBy(site => Math.Abs(site.Cell.Floor - target))!;
+            shop.Room = Room.Shop;
+            earliest = shop.Cell.Floor + gap;
+        }
     }
 
     private static void PlaceSwarmingElites(Layout map, HashSet<Cell> lowPath, MapRandom rng)
@@ -755,7 +959,8 @@ internal static class MapValidator
         int cap = map.SwarmingElites ? MapGenerator.SwarmingEliteNodes(act) + 1 : MapGenerator.PoisonEliteLimit(act);
         int required = map.Spoils ? 4 : 0;
         if (act == 2) required |= 2;
-        if (act == 3) required |= 3;
+        if (act is 1 or 3) required |= 1;
+        if (act == 3) required |= 2;
         var terminals = new List<(Site Site, Route Route)>();
         var states = new Dictionary<Site, HashSet<Route>> { [map.Start] = [default] };
         foreach (Site site in map.Sites.Values.OrderBy(p => p.Cell.Floor))
@@ -790,7 +995,8 @@ internal static class MapValidator
             {
                 bool elite = site.Room == Room.Elite && !site.IsX;
                 int gates = previous.Gates;
-                if (act == 3 && cell.Floor == MapGenerator.ActThreeGateFloor && elite) gates |= 1;
+                if (elite && (act == 1 && cell.Floor == MapGenerator.ActOneGateFloor ||
+                    act == 3 && cell.Floor == MapGenerator.ActThreeGateFloor)) gates |= 1;
                 if (cell.Floor == MapGenerator.ExtraAncientFloor(act) &&
                     site.Room == MapGenerator.ExtraAncientRoom(map.ExtraAncients)) gates |= 2;
                 if (cell.Floor == 10 && site.Room == Room.Treasure) gates |= 4;
@@ -805,12 +1011,18 @@ internal static class MapValidator
             return "Incorrect maximum floor";
         if (act == 3 && map.Sites.Values.Where(site => site.Children.Contains(map.FinalBoss)).Any(site => site.Room != Room.Boss))
             return "Act III bosses must connect directly";
+        bool IsActTwoMidExit(Site site) => site.Cell.Floor < map.Floors - 1;
+        bool actTwoHasMidBoss = act == 2 && terminals.Any(ending => IsActTwoMidExit(ending.Site));
         foreach (var (site, route) in terminals)
         {
             if ((route.Gates & required) != required || route.Elite > cap) return $"Gate or elite cap {site.Cell}: {route}";
             if (act == 1 && (route.Elite < 1 || route.Boss is < 1 or > 3)) return $"Act 1 route {site.Cell}: {route}";
-            if (act == 2 && (route.Boss is < 1 or > 2 || route.Boss == 1 && site.Cell.Floor <= 21))
-                return $"Act 2 route {site.Cell}: {route}";
+            if (act == 2)
+            {
+                int expected = IsActTwoMidExit(site) ? 1 :
+                    (site.Cell.Floor == map.Floors + 1 ? 2 : 1) + (actTwoHasMidBoss ? 1 : 0);
+                if (route.Boss != expected) return $"Act 2 route {site.Cell}: {route}";
+            }
             if (act == 3 && route.Boss != 2) return $"Act 3 route {site.Cell}: {route}";
             if (map.Sites.Values.Where(p => p.Children.Contains(site)).Any(p => p.Room != Room.Boss))
                 return $"Exit without preceding boss {site.Cell}";
@@ -822,7 +1034,7 @@ internal static class MapValidator
             Site[] chests = map.Sites.Values.Where(p => p.Cell.Floor == MapGenerator.ActOneTreasureFloor).ToArray();
             if (chests.Length < 2 || chests.Any(p => p.Room != Room.Treasure || p.Children.Count != 1 ||
                 p.Children[0].Room != Room.Elite || p.Children[0].Cell.Floor != MapGenerator.ActOneGateFloor) ||
-                chests.Select(p => p.Children[0]).Distinct().Count() != 1) return "Treasure lanes must converge at the elite";
+                chests.Select(p => p.Children[0]).Distinct().Count() > 3) return "Invalid Act I treasure and elite routes";
             if (map.Sites.Values.Any(p => p.Cell.Floor is >= 3 and <= MapGenerator.ActOneOpeningFights + 1 &&
                 p.Room is not (Room.Monster or Room.Unknown))) return "Early rooms must be fights or unknowns";
         }
@@ -833,7 +1045,8 @@ internal static class MapValidator
             return "No low-combat one-elite path";
         if (act == 2 && !map.Compass && (!terminals.Any(x => x.Route.EarlyElite > 0) ||
             !terminals.Any(x => x.Route.EarlyElite == 0 && (map.SwarmingElites || x.Route.Elite <= 1)) ||
-            !terminals.Any(x => x.Route.Boss == 1) || !terminals.Any(x => x.Route.Boss == 2)))
+            !terminals.Any(x => x.Site.Cell.Floor == map.Floors - 1) ||
+            !terminals.Any(x => x.Site.Cell.Floor == map.Floors + 1)))
             return "Missing Act 2 bypass or boss variant";
         if (act == 3 && !map.Sites.Values.Any(site => site.Cell.Floor == MapGenerator.ActThreeGateFloor - 1 &&
             site.Room == Room.Rest && site.Children.Any(child => child.Room == Room.Elite)))
@@ -850,6 +1063,7 @@ internal static class MapValidator
         }
         return null;
     }
+
 }
 
 

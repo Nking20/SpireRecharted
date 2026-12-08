@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../MapRules.cs" Link="MapRules.cs" />
+    <Compile Include="../EffectivePlayers.cs" Link="EffectivePlayers.cs" />
   </ItemGroup>
 </Project>
