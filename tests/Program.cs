@@ -5,6 +5,8 @@ var settings = new Settings();
 settings.Validate();
 int failures = 0;
 if (args.Contains("--effective-players")) return EffectivePlayerTests.Run() == 0 ? 0 : 1;
+CheckBossApproaches();
+if (args.Contains("--boss-approaches")) return 0;
 CheckZeroExtraRoutes();
 if (args.Contains("--zero-extra-routes")) return 0;
 CheckEarlyEliteRoutes();
@@ -28,27 +30,70 @@ Run(2, 1000, false, true, swarming: true);
 Run(2, 1000, false, true, swarming: true, extraAncients: false);
 Run(3, 1000, false, false, swarming: true, extraAncients: false);
 Run(2, 1000, true, false, extraAncients: false);
-for (int act = 1; act <= 3; act++)
-{
-    CompareWidths(act, 1000, swarming: false);
-    CompareWidths(act, 1000, swarming: true);
-}
+CheckActOneFloorLimits();
 CheckShortPoisonMap();
-Run(2, 1000, true, false, columns: 7);
 Run(3, 1000, true, false);
-Run(3, 1000, true, false, swarming: true, columns: 7);
+Run(3, 1000, true, false, swarming: true);
 Run(3, 1000, true, false, extraAncients: false);
-Run(2, 1000, false, true, swarming: true, columns: 7);
-Run(3, 1000, false, false, swarming: true, extraAncients: false, columns: 7);
 return failures == 0 ? 0 : 1;
 
 static string Signature(Layout value) => string.Join(";", value.Sites.Values.OrderBy(s => s.Cell.Floor).ThenBy(s => s.Cell.Col)
-    .Select(s => $"{s.Cell}:{s.Room}:{s.Fixed}:{s.IsX}:{string.Join(',', s.Children.Select(c => c.Cell).OrderBy(c => c.Col))}"));
+    .Select(s => $"{s.Cell}:{s.Room}:{s.Fixed}:{s.IsX}:{s.IsActOneGate}:{string.Join(',', s.Children.Select(c => c.Cell).OrderBy(c => c.Col))}"));
+
+void CheckBossApproaches()
+{
+    int checkedMaps = 0;
+    var wideApproaches = new HashSet<(int Act, bool MidAct)>();
+    bool twoWideFlanks = false;
+    foreach (int act in new[] { 1, 2 })
+    foreach (int columnIndex in act == 1 ? new[] { 0, 1, 2 } : new[] { 1 })
+    foreach (int floors in act == 1 ? new[] { 17, 27 } : new[] { 27 })
+    foreach (int extraRoutes in new[] { 0, 4 })
+    foreach (int midBossChance in new[] { 0, 100 })
+    for (ulong seed = 1; seed <= 12; seed++)
+    {
+        int[] weights = [0, 0, 0];
+        weights[columnIndex] = 1;
+        var config = settings with { ActOneFloors = floors, ActOneLongColumnWeights = weights,
+            ExtraRoutesPerSection = extraRoutes, ActOneMidBossPercent = midBossChance, ThirdBossPercent = midBossChance };
+        Layout map;
+        try
+        {
+            map = MapGenerator.Generate(seed, act, config, spoils: act == 2 && seed % 3 == 0, swarmingElites: seed % 2 == 0);
+        }
+        catch (InvalidOperationException error)
+        {
+            throw new InvalidOperationException($"Boss approaches, Act {act}, seed {seed}, floors {floors}, detours {extraRoutes}, mid boss {midBossChance}", error);
+        }
+        Site[] bosses = map.Sites.Values.Where(site => site.Cell.Floor == floors - 2 && site.Room == Room.Boss).ToArray();
+        Site[] campfires = map.Sites.Values.Where(site => site.Room == Room.Rest && site.Children.Any(bosses.Contains)).ToArray();
+        Site[] approaches = map.Sites.Values.Where(site => site.Children.Any(campfires.Contains)).ToArray();
+        bool separate = campfires.Length >= 2 && approaches.Length >= 2 &&
+            (act == 1 ? bosses.Length == 1 : bosses.Length == 2 && approaches.All(approach =>
+                approach.Children.Where(campfires.Contains).SelectMany(fire => fire.Children).Distinct().Count() == 1));
+        if (!separate || map.Floors != floors || map.FinalBoss.Room != Room.Boss)
+            throw new InvalidOperationException($"Act {act} boss approaches merged; seed {seed}, " +
+                $"end column choice {columnIndex}, floors {floors}, detours {extraRoutes}, mid boss {midBossChance}");
+
+        foreach (Site boss in map.Sites.Values.Where(site => site.Room == Room.Boss))
+        {
+            var outerFires = map.Sites.Values.Where(fire => fire.Room == Room.Rest && fire.Children.Contains(boss) &&
+                Math.Abs(fire.Cell.Col - boss.Cell.Col) > 1).ToArray();
+            if (outerFires.Length == 0) continue;
+            wideApproaches.Add((act, boss.Cell.Floor < floors - 2));
+            if (outerFires.Any(fire => fire.Cell.Col < boss.Cell.Col) &&
+                outerFires.Any(fire => fire.Cell.Col > boss.Cell.Col)) twoWideFlanks = true;
+        }
+        checkedMaps++;
+    }
+    if (wideApproaches.Count != 4 || !twoWideFlanks)
+        throw new InvalidOperationException($"Wide campfire coverage: {string.Join(", ", wideApproaches)}, both flanks: {twoWideFlanks}");
+    Console.WriteLine($"Separate boss approaches: {checkedMaps} maps, wide campfires verified on both flanks");
+}
 
 void CheckZeroExtraRoutes()
 {
     int checkedMaps = 0;
-    foreach (int columns in new[] { 5, 7 })
     foreach (int act in new[] { 1, 2, 3 })
     foreach (int floors in act == 1 ? new[] { 17, 27, 36 } : new[] { 27 })
     foreach (int poison in new[] { 0, 100 })
@@ -56,7 +101,7 @@ void CheckZeroExtraRoutes()
     {
         var config = settings with
         {
-            ExtraRoutesPerSection = 0, MapColumns = columns, ActOneFloors = floors, PoisonPercent = [poison, poison, poison]
+            ExtraRoutesPerSection = 0, ActOneFloors = floors, PoisonPercent = [poison, poison, poison]
         };
         config.Validate();
         for (ulong seed = 1; seed <= 48; seed++)
@@ -72,7 +117,7 @@ void CheckZeroExtraRoutes()
             catch (InvalidOperationException error)
             {
                 throw new InvalidOperationException(
-                    $"Zero extra routes: act {act}, {columns} columns, {floors} floors, poison {poison}, swarming {swarming}, seed {seed}", error);
+                    $"Zero extra routes: act {act}, {floors} floors, poison {poison}, swarming {swarming}, seed {seed}", error);
             }
         }
     }
@@ -81,69 +126,128 @@ void CheckZeroExtraRoutes()
 
 void CheckEarlyEliteRoutes()
 {
-    foreach (int columns in new[] { 5, 7 })
+    var firstActCounts = new Dictionary<int, int>();
+    var firstActOpeningCounts = new Dictionary<int, int>();
+    var firstActGateFloors = new HashSet<int>();
+    var earlyEliteCounts = new[] { new Dictionary<int, int>(), new Dictionary<int, int>() };
+    var earlyEliteFloors = new[] { new HashSet<int>(), new HashSet<int>() };
+    int firstActMixedFloors = 0;
+    int regularLaneBranches = 0;
+    int spoilsLaneBranches = 0;
+    for (ulong seed = 1; seed <= 120; seed++)
     {
-        var config = settings with { MapColumns = columns };
-        var firstActCounts = new Dictionary<int, int>();
-        int staggered = 0;
-        for (ulong seed = 1; seed <= 120; seed++)
-        {
-            Layout first = MapGenerator.Generate(seed, 1, config, swarmingElites: seed % 2 == 0);
-            var chests = first.Sites.Values.Where(site => site.Cell.Floor == MapGenerator.ActOneTreasureFloor).ToArray();
-            if (chests.Any(chest => chest.Room != Room.Treasure || chest.Children.Single().Room != Room.Elite))
-                throw new InvalidOperationException($"A treasure path misses its mandatory elite for seed {seed}");
-            Add(firstActCounts, chests.Select(chest => chest.Children.Single()).Distinct().Count());
-            CheckExplorationRooms(first);
+        Layout first = MapGenerator.Generate(seed, 1, settings, swarmingElites: seed % 2 == 0);
+        Site[] gates = first.Sites.Values.Where(site => site.IsActOneGate).ToArray();
+        if (gates.Length is < 2 or > 4 || first.Sites.Values.Any(site => site.Room == Room.Elite && site.Cell.Floor < 10) ||
+            gates.Any(site => site.Cell.Floor is < 10 or > 13))
+            throw new InvalidOperationException($"Act I first elite outside floors 10–13 for seed {seed}");
+        firstActGateFloors.UnionWith(gates.Select(site => site.Cell.Floor));
+        if (gates.Select(site => site.Cell.Floor).Distinct().Count() > 1) firstActMixedFloors++;
+        var avoidingGate = new HashSet<Site> { first.Start };
+        foreach (Site site in first.Sites.Values.OrderBy(site => site.Cell.Floor))
+            if (avoidingGate.Contains(site))
+                foreach (Site child in site.Children.Where(child => !child.IsActOneGate))
+                    avoidingGate.Add(child);
+        if (avoidingGate.Any(site => site.Cell.Floor > MapGenerator.ActOneLatestGateFloor))
+            throw new InvalidOperationException($"Act I route bypassed every mandatory elite for seed {seed}");
+        Add(firstActCounts, gates.Length);
+        Add(firstActOpeningCounts, first.Start.Children.Count);
+        CheckExplorationRooms(first);
 
-            Layout second = MapGenerator.Generate(seed, 2, config, spoils: seed % 3 == 0, swarmingElites: seed % 2 == 0);
-            Site elite = second.Sites.Values.Single(site => site.Room == Room.Elite &&
-                site.Cell.Floor is MapGenerator.VanillaEliteFloor or MapGenerator.ActTwoEarlyEliteLastFloor);
-            Site question = second.Sites.Values.Single(site => site.Fixed && site.Room == Room.Unknown &&
-                site.Cell.Floor is >= 6 and <= 9);
-            if (elite.Cell.Floor != question.Cell.Floor) staggered++;
-            var reachable = new HashSet<Site> { second.Start };
-            foreach (Site site in second.Sites.Values.OrderBy(site => site.Cell.Floor))
-                if (reachable.Contains(site))
-                    foreach (Site child in site.Children.Where(child => child != elite))
-                        reachable.Add(child);
-            if (!reachable.Contains(question) || !reachable.Contains(second.FinalBoss))
-                throw new InvalidOperationException($"Act II lost its early elite bypass for seed {seed}");
-            CheckExplorationRooms(second);
+        Layout second = MapGenerator.Generate(seed, 2, settings, spoils: seed % 3 == 0, swarmingElites: seed % 2 == 0);
+        Layout third = MapGenerator.Generate(seed, 3, settings, swarmingElites: seed % 2 == 0);
+        foreach (Layout map in new[] { second, third })
+        {
+            int index = map.Act - 2;
+            int end = map.Act == 2 ? 11 : 8;
+            var early = map.Sites.Values.Where(site => site.Room == Room.Elite &&
+                site.Cell.Floor >= 4 && site.Cell.Floor <= (map.Act == 2 ? end : 6)).ToArray();
+            if (early.Length is < 1 or > 2)
+                throw new InvalidOperationException($"Act {map.Act} opening elite count for seed {seed}: {early.Length}");
+            Add(earlyEliteCounts[index], early.Length);
+            earlyEliteFloors[index].UnionWith(early.Select(site => site.Cell.Floor));
+
+            var routes = new Dictionary<Site, HashSet<int>> { [map.Start] = [0] };
+            foreach (Site site in map.Sites.Values.Where(site => site.Cell.Floor <= end).OrderBy(site => site.Cell.Floor))
+            {
+                int[] counts = routes[site].Select(count => count + (site.Room == Room.Elite ? 1 : 0)).ToArray();
+                if (counts.Any(count => count > 1 || map.Act == 3 && site.Cell.Floor == end && count != 1))
+                    throw new InvalidOperationException($"Act {map.Act} route has an invalid opening elite count for seed {seed}, at {site.Cell}");
+                foreach (Site child in site.Children)
+                {
+                    if (!routes.TryGetValue(child, out var incoming)) routes[child] = incoming = [];
+                    incoming.UnionWith(counts);
+                }
+            }
         }
-        if (firstActCounts.Count != 3 || staggered is <= 0 or >= 120)
-            throw new InvalidOperationException($"Missing early elite variants: Act I {Show(firstActCounts)}, Act II staggered {staggered}/120");
-        Console.WriteLine($"{columns} columns: Act I gate count {Show(firstActCounts)}, Act II staggered {staggered}/120");
+        var escaping = new HashSet<Site> { second.Start };
+        foreach (Site site in second.Sites.Values.Where(site => site.Cell.Floor < 12).OrderBy(site => site.Cell.Floor))
+            if (escaping.Contains(site))
+                foreach (Site child in site.Children.Where(child => child.Cell.Floor == 2 ||
+                    child.Room is not (Room.Monster or Room.Elite)))
+                    escaping.Add(child);
+        if (!escaping.Any(site => site.Cell.Floor == 12 && site.Room == Room.Ancient))
+            throw new InvalidOperationException($"Act II has no route to the Ancient without battles after floor 2, seed {seed}");
+
+        var band = second.Sites.Values.Where(site => site.Cell.Floor is >= MapGenerator.LastEarlyEliteFloor
+            and <= MapGenerator.ActTwoEarlyEliteLastFloor).ToArray();
+        var rows = band.GroupBy(site => site.Cell.Floor).ToArray();
+        int maxLanes = second.Spoils ? 3 : 4;
+        if (rows.Length != 4 || rows.Any(row => row.Count() < 3 || row.Count() > maxLanes) ||
+            rows.Any(row => row.Max(site => site.Cell.Col) - row.Min(site => site.Cell.Col) < 2))
+            throw new InvalidOperationException($"Act II parallel middle narrowed for seed {seed}");
+        if (second.Sites.Values.Any(site => site.Cell.Floor is >= 4 and < 9 && site.Children.Count > 1))
+        {
+            if (second.Spoils) spoilsLaneBranches++;
+            else regularLaneBranches++;
+        }
+        if (second.Spoils)
+        {
+            Site chest = second.Sites.Values.Single(site => site.Room == Room.Treasure && site.Cell.Floor == 10);
+            if (chest.Children.Count != 3 || chest.Children.Select(child => child.Room).Distinct().Count() < 2 ||
+                chest.Children.SelectMany(child => child.Children).Distinct().Single().Room != Room.Ancient)
+                throw new InvalidOperationException($"Act II Spoils treasure did not fan out toward its Ancient for seed {seed}");
+        }
+        CheckExplorationRooms(second);
     }
+    if (firstActCounts.Count != 3 || firstActMixedFloors == 0 || firstActGateFloors.Count != 4 ||
+        !firstActOpeningCounts.Keys.Any(count => count < 3) || !firstActOpeningCounts.Keys.Any(count => count > 3))
+        throw new InvalidOperationException($"Missing opening or gate variants: Act I openings {Show(firstActOpeningCounts)}, " +
+            $"gates {Show(firstActCounts)}, mixed floors {firstActMixedFloors}");
+    if (earlyEliteCounts.Any(counts => counts.Count != 2) || earlyEliteFloors[0].Count != 6 || earlyEliteFloors[1].Count != 3)
+        throw new InvalidOperationException("Missing opening elite placement variants");
+    if (regularLaneBranches == 0 || spoilsLaneBranches == 0)
+        throw new InvalidOperationException("Missing Act II lane branches before the treasure");
+    Console.WriteLine($"Seven columns: Act I openings {Show(firstActOpeningCounts)}, gates {Show(firstActCounts)}, " +
+        $"mixed floors {firstActMixedFloors}/120; early elites Act II {Show(earlyEliteCounts[0])}, Act III {Show(earlyEliteCounts[1])}");
+    Console.WriteLine($"Act II lane branches before the treasure: regular {regularLaneBranches}/80, Spoils {spoilsLaneBranches}/40");
 }
 
 void CheckActThreeFinales()
 {
-    foreach (int columns in new[] { 5, 7 })
     foreach (bool compass in new[] { false, true })
     foreach (bool swarming in new[] { false, true })
     foreach (ulong seed in Enumerable.Range(1, 32).Select(value => (ulong)value))
     {
-        var config = settings with { MapColumns = columns };
-        Layout map = MapGenerator.Generate(seed, 3, config, compass, swarmingElites: swarming);
-        var fire = map.Sites[new Cell(21, columns / 2)];
+        Layout map = MapGenerator.Generate(seed, 3, settings, compass, swarmingElites: swarming);
+        var fire = map.Sites[new Cell(21, map.Columns / 2)];
         var first = fire.Children.Single();
         if (map.Floors != 23 || fire.Room != Room.Rest || first.Room != Room.Boss ||
             map.Sites.Values.Count(site => site.Room == Room.Boss) != 2 ||
             first.Children.Single() != map.FinalBoss || map.FinalBoss.Children.Single().Room != Room.Exit)
-            throw new InvalidOperationException($"Incorrect Act III finale for seed {seed}, {columns} columns, compass {compass}");
-        if (!compass) CheckExplorationRooms(map, config.ShopFloorGap);
+            throw new InvalidOperationException($"Incorrect Act III finale for seed {seed}, compass {compass}");
+        if (!compass) CheckExplorationRooms(map, settings.ShopFloorGap);
     }
-    Console.WriteLine("Act III: the campfire leads directly to two Bosses in both widths, with and without Compass and Swarming Elites");
+    Console.WriteLine("Act III: the campfire leads directly to two Bosses, with and without Compass and Swarming Elites");
 }
 
 void CheckActTwoMidBoss()
 {
-    foreach (int columns in new[] { 5, 7 })
     foreach (bool swarming in new[] { false, true })
     foreach (bool spoils in new[] { false, true })
     foreach (ulong seed in Enumerable.Range(1, 40).Select(value => (ulong)value))
     {
-        var forced = settings with { ThirdBossPercent = 100, MapColumns = columns };
+        var forced = settings with { ThirdBossPercent = 100 };
         Layout map = MapGenerator.Generate(seed, 2, forced, spoils: spoils, swarmingElites: swarming);
         Site exit = map.Sites.Values.Single(site => site.Room == Room.Exit && site.Cell.Floor < map.Floors - 1);
         Site mid = map.Sites.Values.Single(site => site.Children.Contains(exit));
@@ -156,7 +260,7 @@ void CheckActTwoMidBoss()
         if (compass.Sites.Values.Count(site => site.Room == Room.Boss) != 2)
             throw new InvalidOperationException("The Compass always has two Bosses");
     }
-    Console.WriteLine("Act II: verified the early portal, three-Boss route, shops, Spoils and unchanged Compass for both widths");
+    Console.WriteLine("Act II: verified the early portal, three-Boss route, shops, Spoils and unchanged Compass");
 }
 
 void CheckBossIntermission()
@@ -186,112 +290,35 @@ void CheckBossIntermission()
 
 void CheckShortPoisonMap()
 {
-    foreach (int columns in new[] { 5, 7 })
+    var config = settings with { ActOneFloors = 17, PoisonPercent = [100, 0, 0], ActOneMidBossPercent = 100 };
+    Layout map = MapGenerator.Generate(1, 1, config);
+    CheckExplorationRooms(map);
+    if (!map.Poison || map.Floors != 17 || MapValidator.Error(map) is not null)
     {
-        var config = settings with { ActOneFloors = 17, MapColumns = columns, PoisonPercent = [100, 0, 0], ThirdBossPercent = 100 };
-        Layout map = MapGenerator.Generate(1, 1, config);
-        CheckExplorationRooms(map);
-        if (!map.Poison || map.Floors != 17 || MapValidator.Error(map) is not null)
-        {
-            failures++;
-            Console.Error.WriteLine($"FAIL Act 1 short poison map, columns={columns}");
-        }
+        failures++;
+        Console.Error.WriteLine("FAIL Act I short poison map");
     }
 }
 
-void CompareWidths(int act, int count, bool swarming)
+void CheckActOneFloorLimits()
 {
-    var sevenColumns = settings with { MapColumns = 7 };
-    sevenColumns.Validate();
-    var totals = new (int Rooms, int Rows, int Junctions, int BothEdges, int EliteFloors, int ElitePairs, int EliteSpacing)[2];
-    int failed = 0;
-    for (ulong seed = 0; seed < (ulong)count; seed++)
-    {
-        try
-        {
-            var pair = new[]
-            {
-                MapGenerator.Generate(seed, act, settings, swarmingElites: swarming),
-                MapGenerator.Generate(seed, act, sevenColumns, swarmingElites: swarming)
-            };
-            for (int i = 0; i < pair.Length; i++)
-            {
-                Layout map = pair[i];
-                CheckExplorationRooms(map);
-                if (map.Columns != 5 + 2 * i || map.Floors != pair[0].Floors ||
-                    map.Start.Cell.Col != map.Columns / 2 || MapValidator.Error(map) is not null)
-                    throw new InvalidOperationException($"Invalid {map.Columns}-column map");
-                int lastFloor = map.Floors - (act == 1 ? 3 : 4);
-                var rooms = map.Sites.Values.Where(site => site.Cell.Floor >= 2 && site.Cell.Floor <= lastFloor).ToArray();
-                var elites = rooms.Where(site => MapGenerator.IsPostTreasureElite(map, site))
-                    .GroupBy(site => site.Cell.Floor).ToArray();
-                var pairs = elites.Where(row => row.Count() == 2).ToArray();
-                if (swarming && (elites.Sum(row => row.Count()) != (act == 3 ? 6 : 10) ||
-                    elites.GroupBy(row => MapGenerator.EliteSection(map, row.Key)).Count() != 3 ||
-                    elites.GroupBy(row => MapGenerator.EliteSection(map, row.Key))
-                        .Any(section => section.Sum(row => row.Count()) is < 2 or > 5)))
-                    throw new InvalidOperationException("Post-treasure elite count or coverage changed");
-                ref var total = ref totals[i];
-                total.Rooms += rooms.Length;
-                total.Rows += lastFloor - 1;
-                total.Junctions += rooms.Count(site => site.Room != Room.Boss && site.Children.Count > 1);
-                total.BothEdges += rooms.Any(site => site.Cell.Col == 0) &&
-                    rooms.Any(site => site.Cell.Col == map.Columns - 1) ? 1 : 0;
-                total.EliteFloors += elites.Length;
-                total.ElitePairs += pairs.Length;
-                total.EliteSpacing += pairs.Sum(row => row.Max(site => site.Cell.Col) - row.Min(site => site.Cell.Col));
-            }
-        }
-        catch (InvalidOperationException error)
-        {
-            if (failed++ < 5) Console.Error.WriteLine($"FAIL Act {act} width seed={seed} swarming={swarming}: {error.Message}");
-        }
-    }
-
-    Console.WriteLine($"Act {act} width comparison: paired seeds={count}, swarming={swarming}, failed={failed}");
-    for (int i = 0; i < totals.Length; i++)
-    {
-        var total = totals[i];
-        double separation = total.ElitePairs == 0 ? 0 : (double)total.EliteSpacing / total.ElitePairs;
-        Console.WriteLine($"  {5 + 2 * i} columns: rooms/row {(double)total.Rooms / total.Rows:F2}, " +
-            $"junctions/map {(double)total.Junctions / count:F2}, both edges {total.BothEdges}/{count}, " +
-            $"optional elite floors/map {(double)total.EliteFloors / count:F2}, same-row elite separation {separation:F2} columns");
-    }
-    if (totals[1].Junctions <= totals[0].Junctions || totals[1].Rooms <= totals[0].Rooms)
-    {
-        Console.Error.WriteLine($"FAIL Act {act}: seven columns should add rooms and junctions");
-        failed++;
-    }
-
-    if (act != 1)
-    {
-        failures += failed;
-        return;
-    }
+    foreach (bool swarming in new[] { false, true })
     foreach (int floors in new[] { 17, 36 })
     {
-        var extreme = sevenColumns with { ActOneFloors = floors, ThirdBossPercent = 100 };
+        var config = settings with { ActOneFloors = floors, ActOneMidBossPercent = 100 };
         for (ulong seed = 0; seed < 12; seed++)
         {
-            try
-            {
-                Layout map = MapGenerator.Generate(seed, 1, extreme, swarmingElites: swarming);
-                CheckExplorationRooms(map);
-                if (map.Columns != 7 || map.Floors != floors || MapValidator.Error(map) is not null)
-                    throw new InvalidOperationException("Invalid map at a supported floor limit");
-            }
-            catch (InvalidOperationException error)
-            {
-                if (failed++ < 5) Console.Error.WriteLine($"FAIL Act 1 {floors} floors seed={seed} swarming={swarming}: {error.Message}");
-            }
+            Layout map = MapGenerator.Generate(seed, 1, config, swarmingElites: swarming);
+            CheckExplorationRooms(map);
+            if (map.Columns != 7 || map.Floors != floors || MapValidator.Error(map) is not null)
+                throw new InvalidOperationException($"Invalid Act I map at {floors} floors for seed {seed}, swarming {swarming}");
         }
     }
-    failures += failed;
 }
 
-void Run(int act, int count, bool compass, bool spoils, bool swarming = false, bool extraAncients = true, int columns = 5)
+void Run(int act, int count, bool compass, bool spoils, bool swarming = false, bool extraAncients = true)
 {
-    var config = settings with { EnableExtraAncients = extraAncients, MapColumns = columns };
+    var config = settings with { EnableExtraAncients = extraAncients };
     int failed = 0;
     var maxElite = new Dictionary<int, int>();
     var minElite = new Dictionary<int, int>();
@@ -313,7 +340,7 @@ void Run(int act, int count, bool compass, bool spoils, bool swarming = false, b
             Layout map = MapGenerator.Generate(seed, act, config, compass, spoils, swarming);
             string? error = MapValidator.Error(map);
             if (error is not null) throw new InvalidOperationException(error);
-            if (map.Columns != columns || map.Compass != compass || compass && map.Sites.Keys.Any(cell => cell.Col != columns / 2))
+            if (map.Columns != 7 || map.Compass != compass || compass && map.Sites.Keys.Any(cell => cell.Col != 3))
                 throw new InvalidOperationException("Invalid map width or compass column");
             if (map.Floors != (act == 3 ? 23 : compass ? 25 : 27))
                 throw new InvalidOperationException("Unexpected floor count");
@@ -321,20 +348,19 @@ void Run(int act, int count, bool compass, bool spoils, bool swarming = false, b
             if (act == 1 && map.Start.Children.Any(child => child.Room != Room.Monster))
                 throw new InvalidOperationException("Neow branches must all begin with a normal fight");
             if (act > 1 && (map.Start.Room != Room.Ancient ||
-                map.Sites[new Cell(12, columns / 2)].Room != (extraAncients ? Room.Ancient : Room.Monster)))
+                map.Sites[new Cell(12, map.Columns / 2)].Room != (extraAncients ? Room.Ancient : Room.Monster)))
                 throw new InvalidOperationException("Extra Ancient setting changed the starting Ancient or left an invalid room");
             if (act == 3 && !map.Sites.Values.Any(site => site.Room == Room.Treasure && site.Cell.Floor == 11))
                 throw new InvalidOperationException("Act III treasure should be available on floor 11 before the second Ancient");
-            if (act == 3 && (map.Sites.Values.Any(site => site.Room == Room.Elite && site.Cell.Floor < 8) ||
-                !map.Sites.Values.Any(site => site.Cell.Floor == 7 && site.Room == Room.Rest &&
-                    site.Children.Any(child => child.Cell.Floor == 8 && child.Room == Room.Elite))))
+            if (act == 3 && !map.Sites.Values.Any(site => site.Cell.Floor == 7 && site.Room == Room.Rest &&
+                site.Children.Any(child => child.Cell.Floor == 8 && child.Room == Room.Elite)))
                 throw new InvalidOperationException("Act III should have a campfire leading to the floor 8 elite");
             var optionalElites = map.Sites.Values.Where(site => site.Room == Room.Elite && !site.IsX &&
-                site.Cell.Floor != (act == 1 ? 9 : act == 3 ? 8 : -1)).ToArray();
+                !site.IsActOneGate && (act != 3 || site.Cell.Floor > MapGenerator.ActThreeGateFloor)).ToArray();
             if (compass && act == 2 && (!optionalElites.Select(site => site.Cell.Floor).Order().SequenceEqual(new[] { 8, 16 }) ||
-                map.Sites[new Cell(7, columns / 2)].Room != Room.Shop ||
-                map.Sites[new Cell(15, columns / 2)].Room != Room.Rest ||
-                map.Sites[new Cell(24, columns / 2)].Room != Room.Rest ||
+                map.Sites[new Cell(7, map.Columns / 2)].Room != Room.Shop ||
+                map.Sites[new Cell(15, map.Columns / 2)].Room != Room.Rest ||
+                map.Sites[new Cell(24, map.Columns / 2)].Room != Room.Rest ||
                 map.Sites.Values.Count(site => site.Room == Room.Boss) != 2))
                 throw new InvalidOperationException("Act II Golden Compass must provide two elites, supplies, and a rest between bosses");
             if (compass && act == 3)
@@ -354,8 +380,7 @@ void Run(int act, int count, bool compass, bool spoils, bool swarming = false, b
                 throw new InvalidOperationException("Act III normal maps should have at most one optional exploration elite");
             if (swarming && !compass)
             {
-                int chest = MapGenerator.TreasureFloor(act);
-                var postTreasureElites = optionalElites.Where(site => site.Cell.Floor > chest).ToHashSet();
+                var postTreasureElites = optionalElites.Where(site => MapGenerator.IsPostTreasureElite(map, site)).ToHashSet();
                 if (postTreasureElites.Count != (act == 3 ? 6 : 10))
                     throw new InvalidOperationException("Incorrect post-treasure elite count");
                 if (map.Sites.Values.Any(site => site.Room == Room.Elite && !site.IsX &&
@@ -494,11 +519,12 @@ static int CheckExplorationRooms(Layout map, int requestedGap = 3)
 void CheckSettings()
 {
     var legacy = JsonSerializer.Deserialize<Settings>(
-        """{"ActOneFloors":28,"XWeights":[10,20,30,35,5],"NormalHealthGrowth":4,"EnableBossHealth":false}""")!;
+        """{"ActOneFloors":28,"MapColumns":5,"XWeights":[10,20,30,35,5],"NormalHealthGrowth":4,"EnableBossHealth":false}""")!;
     legacy.Validate();
     var edited = legacy with
     {
         EnableMod = false, EnableExpandedMaps = false, EnableExtraAncients = false, EnableNeowTwoPicks = false,
+        RandomizeOpeningAncients = true,
         EnableDynamicHealth = false, NormalHealthGain = 0, EliteHealthGain = 200, BossHealthGain = 7
     };
     var restored = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(edited))!;
@@ -506,9 +532,12 @@ void CheckSettings()
     var cases = new (bool Passed, string Description)[]
     {
         (legacy.EnableExpandedMaps && legacy.EnableExtraAncients && legacy.EnableDynamicHealth &&
-            legacy.NormalHealthGain == 1 && legacy.EliteHealthGain == 2 && legacy.BossHealthGain == 5 && legacy.MapColumns == 5,
+            legacy.NormalHealthGain == 1 && legacy.EliteHealthGain == 2 && legacy.BossHealthGain == 5,
             "legacy settings use the new default health gains"),
         (legacy.EnableMod && !restored.EnableMod, "master switch defaults on for old settings and round-trips when off"),
+        (!legacy.RandomizeOpeningAncients && legacy.EnableExtraAncients &&
+            restored.RandomizeOpeningAncients && !restored.EnableExtraAncients,
+            "opening Ancient randomization defaults off and is independent of extra Ancients"),
         (restored.ActOneFloors == 28 && restored.XWeights.SequenceEqual(new[] {10, 20, 30, 35, 5}),
             "legacy advanced fields survive save"),
         (!restored.EnableExpandedMaps && !restored.EnableExtraAncients && !restored.EnableNeowTwoPicks &&
@@ -520,7 +549,9 @@ void CheckSettings()
             "shared switch and custom gains"),
         (Reject(legacy with { EliteHealthGain = -1 }) && Reject(legacy with { NormalHealthGain = 201 }),
             "invalid percentages are rejected"),
-        (Reject(legacy with { MapColumns = 6 }), "unsupported map width is rejected")
+        (Enumerable.Range(1, 3).All(act => MapGenerator.Generate(1, act, legacy).Columns == 7) &&
+            !JsonSerializer.Serialize(legacy).Contains("\"MapColumns\""),
+            "a legacy five-column setting is ignored and omitted from new settings")
     };
     foreach (var item in cases.Where(item => !item.Passed))
     {

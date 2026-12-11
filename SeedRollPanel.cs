@@ -4,6 +4,7 @@ using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Entities.Ascension;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Extensions;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Logging;
@@ -11,12 +12,12 @@ using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Acts;
 using MegaCrit.Sts2.Core.Models.Events;
+using MegaCrit.Sts2.Core.Models.RelicPools;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Screens.CustomRun;
 using MegaCrit.Sts2.Core.Random;
-using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 #if !STS2_PUBLIC_BETA
 using MegaCrit.Sts2.Core.Saves;
@@ -100,7 +101,18 @@ internal sealed class SeedRollSearch(StartRunLobby lobby, Settings settings)
         lobby.Players.Count == 1 && ModelDb.AllCharacters.Any(model => model.Id == lobby.LocalPlayer.character.Id) &&
         NGame.Instance?.DebugSeedOverride is null;
 
-    internal AncientEventModel[] AvailableAncients() => Encounters.SharedAncientPool(NewState("2D8LW5H3TK"));
+    internal AncientEventModel[][] AvailableAncients()
+    {
+        RunState state = NewState("2D8LW5H3TK");
+        AncientEventModel[] second = Encounters.ActAncientPool(state, 1);
+        AncientEventModel[] third = Encounters.ActAncientPool(state, 2);
+        return [Opening(1, second), second, Opening(2, third), third];
+
+        AncientEventModel[] Opening(int actIndex, AncientEventModel[] local) => settings.RandomizeOpeningAncients
+            ? local
+            : state.Acts[actIndex].GetUnlockedAncients(state.UnlockState).Concat(state.UnlockState.SharedAncients)
+                .DistinctBy(ancient => ancient.Id).OrderBy(ancient => ancient.Id.Entry, StringComparer.Ordinal).ToArray();
+    }
 
     private RunState NewState(string seed)
     {
@@ -124,10 +136,37 @@ internal sealed class SeedRollSearch(StartRunLobby lobby, Settings settings)
 #endif
     }
 
+    private static void GenerateNativeRooms(RunState state)
+    {
+        // Match the original custom-run room rolls without touching RunManager's live run.
+        var rng = state.Rng.UpFront;
+        state.SharedRelicGrabBag.Populate(ModelDb.RelicPool<SharedRelicPool>().GetUnlockedRelics(state.UnlockState), rng);
+        foreach (Player player in state.Players)
+            player.PopulateRelicGrabBagIfNecessary(rng);
+
+        var shared = state.UnlockState.SharedAncients.ToList().UnstableShuffle(rng);
+        foreach (ActModel act in state.Acts.Skip(1))
+        {
+            var subset = shared.Take(rng.NextInt(shared.Count + 1)).ToList();
+            shared = shared.Except(subset).ToList();
+            act.SetSharedAncientSubset(subset);
+        }
+        foreach (ActModel act in state.Acts)
+        {
+#if STS2_PUBLIC_BETA
+            act.GenerateRooms(state);
+#else
+            act.GenerateRooms(rng, state.UnlockState, isMultiplayer: false);
+#endif
+        }
+    }
+
     internal SeedRollResult? Evaluate(string seed, SeedRollConditions conditions)
     {
         RunState state = NewState(seed);
-        if (SharedOpeningAncientsPatch.ApplyOpeningAncients(state) != 2) return null;
+        GenerateNativeRooms(state);
+        if (settings.RandomizeOpeningAncients)
+            OpeningAncientsPatch.ApplyOpeningAncients(state);
         AncientEventModel secondOpening = state.Acts[1].Ancient;
         AncientEventModel thirdOpening = state.Acts[2].Ancient;
         bool compass = settings.EnableCompass && thirdOpening is Tezcatara;
@@ -138,11 +177,9 @@ internal sealed class SeedRollSearch(StartRunLobby lobby, Settings settings)
         if (settings.EnableExtraAncients)
         {
             state.CurrentActIndex = 1;
-            secondMid = Encounters.SecondAncient(state, new MapPoint(settings.MapColumns / 2, MapGenerator.ExtraAncientFloor(2) - 1));
-            state.AppendToMapPointHistory(MapPointType.Ancient, RoomType.Event, secondOpening.Id);
-            state.AppendToMapPointHistory(MapPointType.Ancient, RoomType.Event, secondMid.Id);
+            secondMid = Encounters.SecondAncient(state, new MapPoint(MapGenerator.ColumnCount / 2, MapGenerator.ExtraAncientFloor(2) - 1));
             state.CurrentActIndex = 2;
-            thirdMid = Encounters.SecondAncient(state, new MapPoint(settings.MapColumns / 2, MapGenerator.ExtraAncientFloor(3) - 1));
+            thirdMid = Encounters.SecondAncient(state, new MapPoint(MapGenerator.ColumnCount / 2, MapGenerator.ExtraAncientFloor(3) - 1));
         }
 
         AncientEventModel?[] ancients = [secondOpening, secondMid, thirdOpening, thirdMid];
@@ -226,7 +263,7 @@ internal sealed partial class SeedRollPanel : ColorRect
     private readonly Label status;
     private readonly VBoxContainer results;
     private SeedRollSearch? context;
-    private AncientEventModel[] ancientOptions = [];
+    private AncientEventModel[][] ancientOptions = [[], [], [], []];
     private int generation;
     private bool searching;
     private static bool Chinese => LocManager.Instance?.Language is "zhs" or "zht";
@@ -333,12 +370,12 @@ internal sealed partial class SeedRollPanel : ColorRect
             {
                 context = new(screen.Lobby, settings);
                 PopulateAncients(settings, context.AvailableAncients());
-                if (ancientOptions.Count(ancient => ancient is not Darv) < 2)
+                if (ancientOptions[0].Length == 0 || ancientOptions[2].Length == 0)
                     context = null;
                 status.Text = context is null
-                    ? Text("当前解锁的开幕先古不足两位。", "Unlock at least two eligible opening Ancients.")
-                    : Text($"当前角色 · 进阶 {screen.Lobby.Ascension} · {settings.MapColumns} 列",
-                        $"Current character · Ascension {screen.Lobby.Ascension} · {settings.MapColumns} columns");
+                    ? Text("第二幕或第三幕没有可用的开幕先古。", "Act II or Act III has no eligible opening Ancient.")
+                    : Text($"当前角色 · 进阶 {screen.Lobby.Ascension}",
+                        $"Current character · Ascension {screen.Lobby.Ascension}");
             }
             catch (Exception error)
             {
@@ -353,14 +390,14 @@ internal sealed partial class SeedRollPanel : ColorRect
         if (!search.Disabled) search.GrabFocus();
     }
 
-    private void PopulateAncients(Settings settings, AncientEventModel[] available)
+    private void PopulateAncients(Settings settings, AncientEventModel[][] available)
     {
         ancientOptions = available;
         for (int slot = 0; slot < ancientMenus.Length; slot++)
         {
             bool extra = slot % 2 == 1;
             if (extra && !settings.EnableExtraAncients) selectedAncients[slot].Clear();
-            else selectedAncients[slot].IntersectWith(available.Where(a => extra || a is not Darv).Select(a => a.Id));
+            else selectedAncients[slot].IntersectWith(available[slot].Select(a => a.Id));
             UpdateAncientButton(slot);
         }
         if (!settings.EnableCompass) compass.ButtonPressed = false;
@@ -391,7 +428,7 @@ internal sealed partial class SeedRollPanel : ColorRect
         }
         else
         {
-            foreach (var ancient in ancientOptions.Where(a => slot % 2 == 1 || a is not Darv))
+            foreach (var ancient in ancientOptions[slot])
             {
                 var button = new CheckBox
                 {

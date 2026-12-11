@@ -2,12 +2,12 @@
 
 《杀戮尖塔 2》Windows Steam 地图模组，支持单人和联机。
 
-## 下载 0.1.61
+## 下载 0.1.81
 
 | Steam 游戏分支 | 游戏版本 | 安装包 |
 | --- | --- | --- |
-| 正式分支 | v0.111.1 | [下载正式版 ZIP](https://github.com/Nking20/SpireRecharted/releases/download/v0.1.61/SpireRecharted-0.1.61-main-v0.111.1.zip) |
-| 测试分支 public-beta | v0.114.0 | [下载测试版 ZIP](https://github.com/Nking20/SpireRecharted/releases/download/v0.1.61/SpireRecharted-0.1.61-beta-v0.114.0.zip) |
+| 正式分支 | v0.111.1 | [下载正式版 ZIP](https://github.com/Nking20/SpireRecharted/releases/download/v0.1.81/SpireRecharted-0.1.81-main-v0.111.1.zip) |
+| 测试分支 public-beta | v0.115.0 | [下载测试版 ZIP](https://github.com/Nking20/SpireRecharted/releases/download/v0.1.81/SpireRecharted-0.1.81-beta-v0.115.0.zip) |
 
 ## 玩法
 

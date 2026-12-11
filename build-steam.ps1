@@ -22,9 +22,9 @@ $targets = @{
         SteamBranch = 'main'
     }
     beta = @{
-        Version = 'v0.114.0'
-        Commit = 'a7b9a9c0'
-        AssemblyHash = 'DDCEB87905B6096DEB7BE975922E24A53992453675DF26DF545B1C46B1826C5D'
+        Version = 'v0.115.0'
+        Commit = '5b7e59a8'
+        AssemblyHash = '395DC11003EA6ABED934D9CE13CEC62C151715B30399A0D7805978A4E3BDBBF0'
         Folder = 'beta'
         SteamBranch = 'public-beta'
     }
@@ -52,7 +52,7 @@ if ($LASTEXITCODE -ne 0) { throw "Build failed for $($target.SteamBranch) ($LAST
 $manifest = Get-Content -LiteralPath (Join-Path $root 'SpireRecharted.json') -Raw | ConvertFrom-Json
 $manifest.min_game_version = $target.Version.Substring(1)
 if ($Branch -eq 'main') {
-    $manifest.description = '可切换五列或七列的扩展地图、额外先古与多 Boss 路线，支持单人和联机 / Expanded maps, extra Ancients, and multi-Boss routes in solo and co-op.'
+    $manifest.description = '七列扩展地图、额外先古与多 Boss 路线，支持单人和联机 / Seven-column expanded maps, extra Ancients, and multi-Boss routes in solo and co-op.'
 }
 $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $payload 'SpireRecharted.json') -Encoding utf8
 Write-Output "Build: $payload"

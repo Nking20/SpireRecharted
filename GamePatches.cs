@@ -10,7 +10,6 @@ using MegaCrit.Sts2.Core.HoverTips;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Audio;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
-using MegaCrit.Sts2.Core.Nodes.Events;
 using MegaCrit.Sts2.Core.Nodes.HoverTips;
 using MegaCrit.Sts2.Core.Bindings.MegaSpine;
 using MegaCrit.Sts2.Core.Combat;
@@ -40,6 +39,7 @@ using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.RunHistoryScreen;
+using MegaCrit.Sts2.Core.Nodes.Vfx;
 using MegaCrit.Sts2.Core.Odds;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Random;
@@ -74,7 +74,7 @@ public static class Plugin
         Callable.From(() => MidActFurCoatPatch.PatchPreview(harmony)).CallDeferred();
         Callable.From(() => RewindCompatibility.PatchAutoPan(harmony)).CallDeferred();
         Callable.From(ModConfigIntegration.RegisterIfAvailable).CallDeferred();
-        Log.Info($"[SpireRecharted] 0.1.61 ({SteamBranchCompatibility.Branch}) loaded.");
+        Log.Info($"[SpireRecharted] 0.1.81 ({SteamBranchCompatibility.Branch}) loaded.");
     }
 
     internal static bool Supported(IRunState state) =>
@@ -151,9 +151,9 @@ internal sealed class ExpandedMap : ActMap
             startMapPoints.Add(child);
     }
 
-    // These fields are persisted in SerializableActMap, including for SavedActMap.
+    // The old width is still recognized for maps already stored in a save.
     internal static bool IsExpanded(ActMap? map) =>
-        map is not null && (map.GetColumnCount() is 5 or 7) && map.BossMapPoint.Children.Any(IsExit);
+        map is not null && (map.GetColumnCount() is 5 or MapGenerator.ColumnCount) && map.BossMapPoint.Children.Any(IsExit);
     internal static bool IsExit(MapPoint point) =>
         point.PointType == MapPointType.Unassigned && point.Children.Count == 0 &&
         point.parents.Count > 0 && point.parents.All(parent =>
@@ -270,8 +270,6 @@ internal static class RestoreFixedNodesPatch
         var chestPoints = map.GetPointsInRow(chestRow).ToArray();
         bool fixedChestLanes = chestPoints.Length > 0 &&
             chestPoints.All(p => p.PointType == MapPointType.Treasure);
-        // Older saves funnel through the Act III elite on floor 6 instead.
-        bool newActThreeGate = actIndex == 2 && !map.GetPointsInRow(5).Any(point => point.PointType == MapPointType.Elite);
         map.StartingMapPoint.CanBeModified = false;
         map.BossMapPoint.CanBeModified = false;
         foreach (MapPoint point in map.GetAllMapPoints())
@@ -279,7 +277,7 @@ internal static class RestoreFixedNodesPatch
             if (compass || ExpandedMap.IsExit(point) ||
                 point.PointType is MapPointType.Boss or MapPointType.Ancient or MapPointType.Elite ||
                 (point.PointType == MapPointType.RestSite && point.Children.Any(child => child.PointType == MapPointType.Boss)) ||
-                (newActThreeGate && point.coord.row == MapGenerator.ActThreeGateFloor - 2 &&
+                (actIndex == 2 && point.coord.row == MapGenerator.ActThreeGateFloor - 2 &&
                     point.PointType == MapPointType.RestSite && point.Children.Any(child => child.PointType == MapPointType.Elite)) ||
                 point.coord.row >= map.BossMapPoint.coord.row - 3 ||
                 (noExtraAncient && point.coord.row == secondAncientRow && point.coord.col == center) ||
@@ -344,8 +342,52 @@ internal static class TravelRulesPatch
 
         // Keep the native next-row flight options, and retain direct links to nodes outside the grid.
         // Entering a portal or a room on the far side of a Boss still requires its actual edge.
-        __result = currentPoint.Children.Concat(__result.Where(point => !ExpandedMap.IsExit(point) &&
-            !point.parents.Any(parent => parent.PointType == MapPointType.Boss))).Distinct();
+        IEnumerable<MapPoint> flightOptions = __result.Where(point => !ExpandedMap.IsExit(point) &&
+            !point.parents.Any(parent => parent.PointType == MapPointType.Boss));
+        const int treasureRow = MapGenerator.ActOneTreasureFloor - 1;
+        const int latestGateRow = MapGenerator.ActOneLatestGateFloor - 1;
+        if (runState.CurrentActIndex == 0 && currentPoint.coord.row is >= treasureRow and < latestGateRow)
+        {
+            // Find the first elites reachable from the treasure, including when a
+            // saved map has multiple connector floors between the treasure and elites.
+            var beforeElite = runState.Map.GetPointsInRow(treasureRow).ToHashSet();
+            var gates = new HashSet<MapPoint>();
+            for (int row = treasureRow; row < latestGateRow; row++)
+                foreach (MapPoint point in runState.Map.GetPointsInRow(row).Where(beforeElite.Contains))
+                    foreach (MapPoint child in point.Children)
+                        (child.PointType == MapPointType.Elite ? gates : beforeElite).Add(child);
+            if (gates.Any(gate => gate.coord.row > currentPoint.coord.row))
+            {
+                var visited = SteamBranchCompatibility.VisitedMapCoords(runState);
+                bool passed = visited?.Any(coord => gates.Any(gate => gate.coord == coord)) == true;
+                flightOptions = flightOptions.Where(point => (beforeElite.Contains(point) || gates.Contains(point)) != passed);
+            }
+        }
+        int act = runState.CurrentActIndex + 1;
+        int lastEliteRow = MapGenerator.OpeningEliteEnd(act) - 1;
+        if (act >= 2 && currentPoint.coord.row >= MapGenerator.FirstEarlyEliteFloor - 2 &&
+            currentPoint.coord.row < lastEliteRow)
+        {
+            const int earlyRow = MapGenerator.FirstEarlyEliteFloor - 1;
+            const int legacyActTwoStartRow = 5;
+            bool hasEarlyElites = Enumerable.Range(earlyRow, MapGenerator.LastEarlyEliteFloor - earlyRow)
+                .SelectMany(runState.Map.GetPointsInRow).Any(point => point.PointType == MapPointType.Elite);
+            int startRow = hasEarlyElites ? earlyRow : legacyActTwoStartRow;
+            int firstTakeoffRow = hasEarlyElites ? startRow - 1 : startRow;
+            if ((hasEarlyElites || act == 2) && currentPoint.coord.row >= firstTakeoffRow &&
+                runState.Map.GetPointsInRow(startRow).All(HasEarlyEliteAhead))
+            {
+                // Flights can swap lanes without bypassing the opening elite or fighting a second one.
+                bool visitedElite = SteamBranchCompatibility.VisitedMapCoords(runState)?.Any(coord =>
+                    coord.row >= startRow && coord.row <= lastEliteRow &&
+                    runState.Map.GetPoint(coord)?.PointType == MapPointType.Elite) == true;
+                flightOptions = flightOptions.Where(point => HasEarlyEliteAhead(point) != visitedElite);
+            }
+        }
+        __result = currentPoint.Children.Concat(flightOptions).Distinct();
+
+        bool HasEarlyEliteAhead(MapPoint point) => point.coord.row <= lastEliteRow &&
+            (point.PointType == MapPointType.Elite || point.Children.Count > 0 && point.Children.All(HasEarlyEliteAhead));
     }
 }
 
@@ -458,9 +500,8 @@ internal static class Encounters
         return list.Count == 0 ? first : list[rank % list.Count];
     }
 
-    internal static AncientEventModel[] SharedAncientPool(IRunState state) =>
-        ModelDb.Acts.SelectMany(act => act.GetUnlockedAncients(state.UnlockState))
-            .Concat(state.UnlockState.SharedAncients)
+    internal static AncientEventModel[] ActAncientPool(IRunState state, int actIndex) =>
+        state.Acts[actIndex].GetUnlockedAncients(state.UnlockState)
             .Where(ancient => ancient is not Neow && ancient.IsAllowed(state))
             .DistinctBy(ancient => ancient.Id)
             .OrderBy(ancient => ancient.Id.Entry, StringComparer.Ordinal)
@@ -475,52 +516,41 @@ internal static class Encounters
             ModelDb.GetByIdOrNull<AncientEventModel>(visitedId) is { } visitedAncient)
             return visitedAncient;
 
-        var used = state.Acts.Skip(1).Select(act => act.Ancient.Id).ToHashSet();
-        if (actIndex == 2 && state.MapPointHistory.ElementAtOrDefault(1) is { } previousAct)
-        {
-            foreach (var entry in previousAct.Skip(1).Where(entry => entry.MapPointType == MapPointType.Ancient))
-                if (entry.Rooms.FirstOrDefault()?.ModelId is { } ancientId) used.Add(ancientId);
-        }
-
-        AncientEventModel[] pool = SharedAncientPool(state);
-        var candidates = pool.Where(ancient => !used.Contains(ancient.Id)).ToArray();
-        if (candidates.Length == 0)
-            candidates = pool.Where(ancient => ancient is not Darv && ancient.Id != state.Act.Ancient.Id).ToArray();
-        if (candidates.Length == 0)
-            return state.Act.Ancient;
+        AncientEventModel[] pool = ActAncientPool(state, actIndex);
+        if (pool.Length == 0) return state.Act.Ancient;
+        var candidates = pool.Where(ancient => ancient.Id != state.Act.Ancient.Id).ToArray();
+        if (candidates.Length == 0) candidates = pool;
         var random = new MapRandom(state.Rng.Seed ^ 0x0A11C1E17UL ^ (ulong)actIndex);
         return candidates[random.Next(candidates.Length)];
     }
 }
 
 [HarmonyPatch(typeof(RunManager), nameof(RunManager.GenerateRooms))]
-internal static class SharedOpeningAncientsPatch
+internal static class OpeningAncientsPatch
 {
     private static readonly FieldInfo rooms = AccessTools.Field(typeof(ActModel), "_rooms");
 
     private static void Postfix(RunManager __instance)
     {
         var state = __instance.DebugOnlyGetState();
-        if (state is null || !Plugin.Supported(state) || !Configuration.ForRun(state).EnableExpandedMaps)
+        if (state is null || !Plugin.Supported(state) ||
+            Configuration.ForRun(state) is not { EnableExpandedMaps: true, RandomizeOpeningAncients: true })
             return;
 
         ApplyOpeningAncients(state);
     }
 
-    internal static int ApplyOpeningAncients(RunState state)
+    internal static void ApplyOpeningAncients(RunState state)
     {
-        var pool = Encounters.SharedAncientPool(state).Where(ancient => ancient is not Darv).ToList();
         var random = new MapRandom(state.Rng.Seed ^ 0xA11C1E17UL);
-        int assigned = Math.Min(state.Acts.Count - 1, pool.Count);
-        for (int i = 1; i <= assigned; i++)
+        for (int i = 1; i < state.Acts.Count; i++)
         {
-            int pick = random.Next(pool.Count);
+            AncientEventModel[] pool = Encounters.ActAncientPool(state, i);
+            if (pool.Length == 0) continue;
             // Keep the native RoomSet so map icons, room entry and saved acts use the same Ancient.
             var actRooms = (RoomSet)rooms.GetValue(state.Acts[i])!;
-            actRooms.Ancient = pool[pick];
-            pool.RemoveAt(pick);
+            actRooms.Ancient = pool[random.Next(pool.Length)];
         }
-        return assigned;
     }
 }
 
@@ -751,6 +781,70 @@ internal static class BossProgression
             current = null;
         return history.SelectMany(point => point.Rooms).Count(room => room.RoomType == RoomType.Boss &&
             room.TurnsTaken > 0 && room.MonsterIds.Count > 0 && !ReferenceEquals(room, current));
+    }
+}
+
+[HarmonyPatch(typeof(UnknownMapPointOdds), nameof(UnknownMapPointOdds.Roll))]
+internal static class ExpandedUnknownRoomOddsPatch
+{
+    private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        var code = instructions.ToList();
+        FieldInfo odds = AccessTools.DeclaredField(typeof(UnknownMapPointOdds), "_nonEventOdds");
+        MethodInfo enumerator = AccessTools.Method(typeof(Dictionary<RoomType, float>), nameof(Dictionary<RoomType, float>.GetEnumerator));
+        MethodInfo adjust = AccessTools.Method(typeof(ExpandedUnknownRoomOddsPatch), nameof(EffectiveOdds));
+        int index = code.FindIndex(1, instruction => instruction.Calls(enumerator));
+        while (index > 0 && !code[index - 1].LoadsField(odds))
+            index = code.FindIndex(index + 1, instruction => instruction.Calls(enumerator));
+        if (index < 0) throw new InvalidOperationException("Could not find the unknown room probability roll.");
+
+        // Change the thresholds used by the roll. The game's stored counters stay in their original units.
+        code.Insert(index, new CodeInstruction(OpCodes.Ldarg_2).MoveLabelsFrom(code[index]));
+        code.Insert(index + 1, new CodeInstruction(OpCodes.Call, adjust));
+        return code;
+    }
+
+    private static Dictionary<RoomType, float> EffectiveOdds(Dictionary<RoomType, float> odds, IRunState run)
+    {
+        if (!ExpandedMap.IsExpanded(run.Map) || !Plugin.Supported(run)) return odds;
+
+        var effective = new Dictionary<RoomType, float>(odds);
+        effective[RoomType.Monster] *= BalanceRules.UnknownMonsterOddsMultiplier;
+        effective[RoomType.Treasure] *= BalanceRules.UnknownTreasureOddsMultiplier;
+        return effective;
+    }
+}
+
+[HarmonyPatch(typeof(CardRarityOdds), nameof(CardRarityOdds.Roll))]
+internal static class CombatCardRarityGrowthPatch
+{
+    private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        MethodInfo getter = AccessTools.PropertyGetter(typeof(CardRarityOdds), nameof(CardRarityOdds.RarityGrowth));
+        MethodInfo growth = AccessTools.Method(typeof(CombatCardRarityGrowthPatch), nameof(GetGrowth));
+        foreach (CodeInstruction instruction in instructions)
+        {
+            if (!instruction.Calls(getter))
+            {
+                yield return instruction;
+                continue;
+            }
+
+            yield return new CodeInstruction(OpCodes.Ldarg_1).MoveLabelsFrom(instruction);
+            yield return new CodeInstruction(OpCodes.Call, growth).MoveBlocksFrom(instruction);
+        }
+    }
+
+    private static float GetGrowth(CardRarityOdds odds, CardRarityOddsType type)
+    {
+        float growth = odds.RarityGrowth;
+        if (type is not (CardRarityOddsType.RegularEncounter or CardRarityOddsType.EliteEncounter) ||
+            RunManager.Instance?.DebugOnlyGetState() is not { } run ||
+            run.CurrentRoom is not CombatRoom { RoomType: RoomType.Monster or RoomType.Elite } ||
+            !ExpandedMap.IsExpanded(run.Map) || !Plugin.Supported(run))
+            return growth;
+
+        return growth * BalanceRules.CombatRareGrowthMultiplier;
     }
 }
 
@@ -1015,18 +1109,17 @@ internal static class AncientChoicePatch
         Creature creature = player.Creature;
         int heal = BalanceRules.SecondAncientSkipHeal(creature.MaxHp, creature.CurrentHp);
         int gold = BalanceRules.AncientSkipGold(act, run.Rng.Seed, player.NetId, isOpening);
+        var blessing = SpireRechartedAncientBlessing.Create(__instance, heal, gold, SkipMaxHp);
         var description = new LocString("events", SkipKey + ".description");
         description.Add("SkipHeal", heal);
         description.Add("SkipGold", gold);
         description.Add("SkipMaxHp", SkipMaxHp);
+        description.Add("SkipBlessing", blessing.Title);
         options.Add(new EventOption(__instance, async () =>
         {
-            if (heal > 0)
-                await CreatureCmd.Heal(creature, heal, playAnim: false);
-            await CreatureCmd.GainMaxHp(creature, SkipMaxHp);
-            await PlayerCmd.GainGold(gold, player);
+            await blessing.Grant(player);
             finish(__instance);
-        }, new LocString("events", SkipKey + ".title"), description, SkipKey, []));
+        }, new LocString("events", SkipKey + ".title"), description, SkipKey, []).WithRelic(blessing));
     }
 
     private static void AddCurseToRewards(List<EventOption> options, Player player, IRunState run, int act)
@@ -1053,24 +1146,6 @@ internal static class AncientChoicePatch
         }
     }
 
-    [HarmonyPatch(typeof(NEventOptionButton), nameof(NEventOptionButton._Ready))]
-    private static class OptionPresentation
-    {
-        private const string GoldIcon = "res://images/atlases/ui_atlas.sprites/top_bar/top_bar_gold.tres";
-
-        private static void Postfix(NEventOptionButton __instance)
-        {
-            if (__instance.Option.TextKey != SkipKey) return;
-            if (__instance.GetNodeOrNull<TextureRect>("%RelicIcon") is not { } icon ||
-                !ResourceLoader.Exists(GoldIcon))
-                return;
-
-            icon.Texture = GD.Load<Texture2D>(GoldIcon);
-            icon.GetNodeOrNull<TextureRect>("%Outline")?.Hide();
-            icon.Show();
-        }
-    }
-
     [HarmonyPatch(typeof(LocManager), nameof(LocManager.GetTable))]
     private static class LocalizeSkip
     {
@@ -1079,9 +1154,9 @@ internal static class AncientChoicePatch
             if (name != "events" || __result.IsLocalKey(SkipKey + ".title")) return;
             var (title, description) = __instance.Language switch
             {
-                "zhs" => ("我不稀罕！", "额外恢复 {SkipHeal} 点生命，获得 {SkipGold} 金币和 {SkipMaxHp} 点最大生命。"),
-                "zht" => ("我不稀罕！", "額外恢復 {SkipHeal} 點生命，獲得 {SkipGold} 金幣和 {SkipMaxHp} 點最大生命。"),
-                _ => ("I don't need it!", "Recover {SkipHeal} HP and gain {SkipGold} Gold and {SkipMaxHp} max HP.")
+                "zhs" => ("我不稀罕！", "获得{SkipBlessing}。额外恢复 {SkipHeal} 点生命，获得 {SkipGold} 金币和 {SkipMaxHp} 点最大生命。"),
+                "zht" => ("我不稀罕！", "獲得{SkipBlessing}。額外恢復 {SkipHeal} 點生命，獲得 {SkipGold} 金幣和 {SkipMaxHp} 點最大生命。"),
+                _ => ("I don't need it!", "Obtain {SkipBlessing}. Recover {SkipHeal} HP and gain {SkipGold} Gold and {SkipMaxHp} Max HP.")
             };
             __result.MergeWith(new Dictionary<string, string>
             {
@@ -1496,6 +1571,11 @@ internal static class SpecialIconsPatch
 internal static class AlignNodesPatch
 {
     internal const float BossNudge = 12f;
+    internal const float AncientScale = 0.90f;
+    private const float MidActAncientScale = 1.85f;
+    private const float OpeningY = 670f;
+    private const float RowSpacingMultiplier = 0.83f;
+    private const float ConsecutiveBossSpacingMultiplier = 1.30f;
     private static void Prefix(NMapScreen __instance, ref NMapPoint mapPointNode, MapPoint mapPoint,
         ActMap ____map, IRunState ____runState, Control ____points, Control ____mapContainer, NMapBg ____mapBgContainer,
         Dictionary<MapCoord, NMapPoint> ____mapPointDictionary)
@@ -1515,47 +1595,68 @@ internal static class AlignNodesPatch
             placeholder.QueueFree();
         }
 
-        // Vanilla uses 2325 units over GetNumberOfRooms intervals. Keep that spacing
-        // even when the expanded map has more rows than the original act.
-        float spacing = 2325f / ____runState.Act.GetNumberOfRooms(isMultiplayer: false);
+        // Use the game's spacing as a baseline, then leave more room for the landmark art and paths.
+        bool earlyAct = ____runState.CurrentActIndex < 2;
+        float spacing = 2325f * (earlyAct ? 1.40f : 1.30f) * RowSpacingMultiplier /
+            ____runState.Act.GetNumberOfRooms(isMultiplayer: false);
         if (____runState.Act.HasSecondBoss) spacing *= 0.9f;
-        float[] rowOffsets = Enumerable.Range(0, ____map.GetRowCount()).Select(row => row * spacing).ToArray();
+        var consecutiveBossRows = ____map.GetAllMapPoints().Where(parent => parent.PointType == MapPointType.Boss)
+            .SelectMany(parent => parent.Children.Where(child => child.PointType == MapPointType.Boss &&
+                child.coord.row == parent.coord.row + 1)).Select(child => child.coord.row).ToHashSet();
+        var rowOffsets = new float[____map.GetRowCount()];
+        for (int row = 1; row < rowOffsets.Length; row++)
+            rowOffsets[row] = rowOffsets[row - 1] +
+                spacing * (consecutiveBossRows.Contains(row) ? ConsecutiveBossSpacingMultiplier : 1f);
         // Ordinary room scenes paint their icon at the center of a small control, while
         // the game's path API takes that control's origin. Use the same inset for large art.
         Vector2 pointInset = ____mapPointDictionary.Values.OfType<NNormalMapPoint>().First().Size * 0.5f;
         var rowBounds = ____mapPointDictionary.Keys.GroupBy(c => c.row).ToDictionary(
             row => row.Key, row => (Left: row.Min(c => c.col), Right: row.Max(c => c.col)));
-        int bossRow = ____map.BossMapPoint.coord.row;
         int rightEdge = ____map.GetColumnCount() - 1;
         int centerColumn = rightEdge / 2;
-        bool outerBoss = ____map.BossMapPoint.coord.col == 0 || ____map.BossMapPoint.coord.col == rightEdge;
+        float step = (earlyAct ? 232f : 210f) * 4f / rightEdge;
+        var bossWidths = new Dictionary<NBossMapPoint, float>();
         foreach (var (coord, node) in ____mapPointDictionary)
         {
             // Position is relative to the parent and already includes the Control anchor.
             var anchor = node.Position - new Vector2(node.GetOffset(Side.Left), node.GetOffset(Side.Top));
-            float taper = outerBoss ? Math.Clamp((coord.row - (bossRow - 5)) / 4f, 0f, 1f) : 0f;
-            float step = (210f - 70f * taper) * 4f / rightEdge;
             var (left, right) = rowBounds[coord.row];
-            var before = rowBounds.GetValueOrDefault(coord.row - 1, (Left: left, Right: right));
-            var after = rowBounds.GetValueOrDefault(coord.row + 1, (Left: left, Right: right));
-            // Shift every point in a row together, so even an off-center route remains planar.
-            float midpoint = (before.Left + before.Right + 2 * (left + right) + after.Left + after.Right) / 8f;
-            float shift = coord.row <= 1 ? 0f : Math.Clamp((centerColumn - midpoint) * step * 0.60f,
-                -left * step, (rightEdge - right) * step);
-            float x = -pointInset.X + step * (coord.col - centerColumn) + shift;
-            var center = anchor + new Vector2(x, 740f - rowOffsets[coord.row]);
+            // Translate each row as a unit, retaining a small visual bias toward its original column.
+            // Keep the opening and its first branches aligned with the original column centres.
+            float midpoint = coord.row <= 1 ? centerColumn : (left + right) * 0.5f;
+            float columnOffset = (midpoint - centerColumn) * 0.15f;
+            float x = -pointInset.X + step * (coord.col - midpoint + columnOffset);
+            var center = anchor + new Vector2(x, OpeningY - rowOffsets[coord.row]);
             if (node is NBossMapPoint or NAncientMapPoint)
             {
                 node.PivotOffset = node.Size * 0.5f;
-                float scale = node is NBossMapPoint ? Math.Min(0.46f, spacing / 280f) : 0.50f;
+                float scale = node is NBossMapPoint ? Math.Min(0.64f, spacing / 280f) : AncientScale;
                 node.Scale = new Vector2(scale, scale);
+            }
+            else if (node.Point.PointType == MapPointType.Ancient)
+            {
+                // Mid-act Ancients are drawn by the normal room scene.
+                node.PivotOffset = node.Size * 0.5f;
+                node.Scale = Vector2.One * MidActAncientScale;
             }
             node.Position = node is NNormalMapPoint ? center : center + pointInset - node.Size * 0.5f;
             if (node is NBossMapPoint boss)
             {
                 boss.Position += Vector2.Right * BossNudge;
-                CenterBossVisual(boss);
+                bossWidths.Add(boss, CenterBossVisual(boss));
             }
+        }
+        foreach (var row in bossWidths.Keys.GroupBy(boss => boss.Point.coord.row))
+        {
+            var pair = row.OrderBy(boss => boss.Point.coord.col).ToArray();
+            if (pair.Length != 2) continue;
+            var left = pair[0];
+            var right = pair[1];
+            float distance = right.Position.X + right.Size.X * 0.5f - left.Position.X - left.Size.X * 0.5f;
+            float minimum = Math.Max(248f, (bossWidths[left] + bossWidths[right]) * 0.5f + 32f);
+            Vector2 offset = Vector2.Right * (Math.Max(0f, minimum - distance) * 0.5f);
+            left.Position -= offset;
+            right.Position += offset;
         }
         MapPoint exit = ____map.BossMapPoint.Children.Single(ExpandedMap.IsExit);
         NMapPoint portal = ____mapPointDictionary[exit.coord];
@@ -1583,7 +1684,7 @@ internal static class AlignNodesPatch
         }
     }
 
-    private static void CenterBossVisual(NBossMapPoint boss)
+    private static float CenterBossVisual(NBossMapPoint boss)
     {
         Vector2 target = boss.GetGlobalTransform() * (boss.Size * 0.5f);
         Node2D spine = boss.GetNode<Node2D>("%SpineSprite");
@@ -1594,23 +1695,34 @@ internal static class AlignNodesPatch
             {
                 Vector2 center = spine.GetGlobalTransform() * art.GetCenter();
                 spine.Position += InParentSpace(spine, target - center);
+                return GetWidthInMap(boss, spine, art.Size.X);
             }
-            return;
+            return boss.Size.X * boss.Scale.X;
         }
 
         var image = boss.GetNode<TextureRect>("%PlaceholderImage");
         var outline = boss.GetNode<TextureRect>("%PlaceholderOutline");
-        Vector2 artCenter = image.Size * 0.5f;
+        var inkBounds = new Rect2(Vector2.Zero, image.Size);
         using Image? pixels = image.Texture?.GetImage();
         if (pixels is not null && (!pixels.IsCompressed() || pixels.Decompress() == Error.Ok))
         {
             Rect2I ink = pixels.GetUsedRect();
             if (ink.HasArea())
-                artCenter = ((Vector2)ink.Position + (Vector2)ink.Size * 0.5f) / (Vector2)pixels.GetSize() * image.Size;
+            {
+                Vector2 pixelToControl = image.Size / (Vector2)pixels.GetSize();
+                inkBounds = new Rect2((Vector2)ink.Position * pixelToControl, (Vector2)ink.Size * pixelToControl);
+            }
         }
-        Vector2 delta = target - image.GetGlobalTransform() * artCenter;
+        Vector2 delta = target - image.GetGlobalTransform() * inkBounds.GetCenter();
         image.Position += InParentSpace(image, delta);
         outline.Position += InParentSpace(outline, delta);
+        return GetWidthInMap(boss, image, inkBounds.Size.X);
+    }
+
+    private static float GetWidthInMap(NBossMapPoint boss, CanvasItem art, float width)
+    {
+        Transform2D transform = art.GetGlobalTransform();
+        return Math.Abs(InParentSpace(boss, transform * new Vector2(width, 0f) - transform.Origin).X);
     }
 
     private static Vector2 InParentSpace(CanvasItem item, Vector2 delta)
@@ -1618,6 +1730,39 @@ internal static class AlignNodesPatch
         Transform2D inverse = item.GetParent<CanvasItem>().GetGlobalTransform().AffineInverse();
         return inverse * delta - inverse.Origin;
     }
+}
+
+[HarmonyPatch(typeof(NMapCircleVfx), nameof(NMapCircleVfx._Ready))]
+internal static class AncientVisitedCirclePatch
+{
+    private static void Postfix(IRunState ____runState, MapCoord ____mapCoord, TextureRect ____image)
+    {
+        ActMap map = ____runState.Map;
+        if (!ExpandedMap.IsExpanded(map) || ____mapCoord == map.StartingMapPoint.coord ||
+            map.GetPoint(____mapCoord)?.PointType != MapPointType.Ancient) return;
+
+        // Scale the artwork independently of the room icon and the circle's entrance tween.
+        ____image.PivotOffset = ____image.Size * 0.5f;
+        ____image.Scale *= 0.65f;
+    }
+}
+
+[HarmonyPatch(typeof(NAncientMapPoint), nameof(NAncientMapPoint._Process))]
+internal static class AncientMapPulseScalePatch
+{
+    private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+    {
+        var one = AccessTools.PropertyGetter(typeof(Vector2), nameof(Vector2.One));
+        var baseScale = AccessTools.DeclaredMethod(typeof(AncientMapPulseScalePatch), nameof(GetBaseScale));
+        foreach (CodeInstruction instruction in instructions)
+        {
+            if (instruction.Calls(one)) instruction.operand = baseScale;
+            yield return instruction;
+        }
+    }
+
+    private static Vector2 GetBaseScale() => ExpandedMap.IsExpanded(RunManager.Instance?.DebugOnlyGetState()?.Map)
+        ? Vector2.One * AlignNodesPatch.AncientScale : Vector2.One;
 }
 
 internal sealed record MapViewport(float[] RowOffsets, Vector2 PointInset, Control Container, NMapPoint Portal)
@@ -1683,6 +1828,7 @@ internal static class LargeNodeEndpointPatch
 [HarmonyPatch(typeof(NMapBg), SteamBranchCompatibility.ResizeMapBackgroundMethod)]
 internal static class MapPaperPatch
 {
+    private const float PortalTopMargin = 240f;
     private sealed record Paper(Vector2 Scale, Vector2 Pivot, NMapPoint Portal);
 
     private static readonly ConditionalWeakTable<NMapBg, Paper> papers = new();
@@ -1692,6 +1838,16 @@ internal static class MapPaperPatch
     {
         papers.Add(background, new Paper(background.Scale, background.PivotOffset, portal));
         resize.Invoke(background, null);
+    }
+
+    [HarmonyPatch(typeof(NMapBg), nameof(NMapBg._Ready))]
+    private static class RefreshAfterLayout
+    {
+        private static void Postfix(NMapBg __instance) => __instance.Resized += () =>
+        {
+            // Opening the map assigns the current act's paper textures and can change the container height.
+            if (papers.TryGetValue(__instance, out _)) resize.Invoke(__instance, null);
+        };
     }
 
     internal static void Reset(NMapBg background, NMapDrawings drawings)
@@ -1709,7 +1865,7 @@ internal static class MapPaperPatch
         if (!papers.TryGetValue(__instance, out var paper)) return;
         var parentSpace = __instance.GetParent<Control>().GetGlobalTransform().AffineInverse();
         float portalY = (parentSpace * (paper.Portal.GetGlobalTransform() * (paper.Portal.Size * 0.5f))).Y;
-        float extraHeight = Math.Max(0f, __instance.Position.Y - portalY + 176f);
+        float extraHeight = Math.Max(0f, __instance.Position.Y - portalY + PortalTopMargin);
         float height = __instance.Size.Y;
         if (height <= 0f) return;
 
@@ -1795,7 +1951,7 @@ internal static class LargeNodeMarkerPatch
     private static void Prefix(NMapMarker __instance, NMapPoint node, ref Vector2 ____posOffset, out Vector2 __state)
     {
         __state = ____posOffset;
-        if (node is not (NBossMapPoint or NAncientMapPoint) ||
+        if ((node is not NBossMapPoint && node.Point.PointType != MapPointType.Ancient) ||
             !ExpandedMap.IsExpanded(RunManager.Instance.DebugOnlyGetState()?.Map)) return;
         float iconHalfHeight = node.Size.X * node.Scale.Y * 0.42f;
         ____posOffset.Y = node.Size.Y * 0.5f - iconHalfHeight - __instance.Size.Y - 3f;

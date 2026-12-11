@@ -2,12 +2,12 @@
   "EnableMod": true,
   "EnableExpandedMaps": true,
   "EnableExtraAncients": true,
+  "RandomizeOpeningAncients": false,
   "EnableDynamicHealth": true,
   "NormalHealthGain": 1,
   "EliteHealthGain": 2,
   "BossHealthGain": 5,
   "ActOneFloors": 27,
-  "MapColumns": 5,
   "ShopFloorGap": 3,
   "PoisonPercent": [
     1,
@@ -19,6 +19,7 @@
     1,
     1
   ],
+  "ActOneMidBossPercent": 33,
   "ThirdBossPercent": 20,
   "ExtraRoutesPerSection": 4,
   "DiagonalPercent": 55,

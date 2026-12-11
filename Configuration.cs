@@ -211,7 +211,7 @@ internal static class Configuration
             settings = savedMap is not null && ExpandedMap.IsExpanded(new SavedActMap(savedMap))
                 ? Current with
                 {
-                    EnableMod = true, EnableExpandedMaps = true, EnableExtraAncients = true, MapColumns = savedMap.GridWidth,
+                    EnableMod = true, EnableExpandedMaps = true, EnableExtraAncients = true,
                     EnableDynamicHealth = true, NormalHealthGain = 1, EliteHealthGain = 2, BossHealthGain = 5,
                     LockedEffectiveParty = null
                 }
@@ -453,8 +453,6 @@ internal static class ModConfigIntegration
             s => s.EnableMod, (s, v) => s with { EnableMod = v });
         toggle(nameof(Settings.EnableExpandedMaps), new("启用扩展地图", "啟用擴展地圖", "Expanded maps"),
             s => s.EnableExpandedMaps, (s, v) => s with { EnableExpandedMaps = v });
-        toggle("SevenColumnMaps", new("七列地图（全部三幕）", "七列地圖（全部三幕）", "Seven-column maps (all acts)"),
-            s => s.MapColumns == 7, (s, v) => s with { MapColumns = v ? 7 : 5 });
         integer(nameof(Settings.ShopFloorGap), new("商店最小楼层间距", "商店最小樓層間距", "Minimum shop floor gap"),
             s => s.ShopFloorGap, (s, v) => s with { ShopFloorGap = v }, Settings.MinShopFloorGap, Settings.MaxShopFloorGap,
             new("常规扩展图的商店楼层号至少相差几层。空间不足时可缩短间距。下一局生效。",
@@ -462,6 +460,8 @@ internal static class ModConfigIntegration
                 "Minimum floor-number difference between shops on regular expanded maps. Tight layouts may use a smaller gap. Applies to the next run."));
         toggle(nameof(Settings.EnableExtraAncients), new("额外先古", "額外先古", "Extra Ancients"),
             s => s.EnableExtraAncients, (s, v) => s with { EnableExtraAncients = v });
+        toggle(nameof(Settings.RandomizeOpeningAncients), new("随机开幕先古（限本幕）", "隨機開幕先古（限本幕）", "Randomize opening Ancients within each act"),
+            s => s.RandomizeOpeningAncients, (s, v) => s with { RandomizeOpeningAncients = v });
         toggle(nameof(Settings.EnableNeowTwoPicks), new("涅奥 5 选 2", "涅奧 5 選 2", "Neow: Pick two of five"),
             s => s.EnableNeowTwoPicks, (s, v) => s with { EnableNeowTwoPicks = v });
         header("DynamicHealthGroup", new("共用生命系数", "共用生命係數", "Shared enemy HP scaling"));
